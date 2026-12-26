@@ -94,6 +94,7 @@ cp .env.example .env
 | `MESHCORE_HISTORY_DAYS` | `90` | How many days messages are kept; `0` = no history |
 | `MESHCORE_HISTORY_DMS` | `1` | `0` = do not save direct messages |
 | `MESHCORE_HISTORY_FILE` | `~/.local/share/meshchat/history.db` | Where the history is stored |
+| `MESHCORE_DM_BELL` | `1` | `0` = no terminal bell for new direct messages (mentions in channels always ring) |
 | `MESHCORE_STATUS_INTERVAL_SEC` | `120` | How often the device status panel refreshes (at least every 15 seconds over the network) |
 | `MESHCORE_REGION_NAME` | *(empty)* | Purely informational label shown in the settings view (e.g. `EU868`) — not used to derive radio parameters |
 | `MESHCORE_REGION_FREQ` / `_BW` / `_SF` / `_CR` | *(empty)* | Optional radio parameters (frequency in MHz, bandwidth in kHz, spreading factor, coding rate) applied once at startup via `set_radio()`. **Only applied if all four are set** — otherwise the node's current radio config is left untouched. `meshcore` has no named "region" command; the presets in the official app (EU868, US915, ...) just call `set_radio()` with concrete numbers under the hood, so fill these in with values you already know are correct for your local mesh (e.g. read off the app's "Choose Preset" screen) rather than guessing. |
@@ -146,6 +147,7 @@ The connection from `.env` can be overridden for a single run:
 | `m` | Write a direct message to a contact |
 | `N` | Create a new channel — asks for a name, then optionally a 32-hex-character secret key (leave empty to auto-derive one from the name, "hashtag channel" style — see note below), then which channel **slot** to use (shows the currently free ones; leave empty to auto-pick the first free one) |
 | `P` | Add a public channel — asks for a name (prefilled `Public`, editable), then the slot. Typing `Public` gets you MeshCore's one canonical, world-shared Public channel (fixed well-known key); any other name creates a new, separate public **topic** channel instead (key auto-derived from that name, like `#test`) — see note below |
+| `R` | Resend the latest message marked with `⚠` in this chat. A direct message without confirmation may have arrived anyway, then the recipient gets it twice |
 | `T` | Send a trace packet and report which/how many repeaters answered (see delivery confirmation note below) |
 | `K` | Show the selected channel's secret key (e.g. to share it with someone) |
 | `D` | Delete the selected channel, or the saved messages of the selected conversation (with confirmation) |

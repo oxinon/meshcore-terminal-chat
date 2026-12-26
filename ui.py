@@ -45,7 +45,7 @@ def safe_addstr(stdscr, y, x, text, attr=0):
 # cut off when the window is narrow.
 HINTS = {
     "chat": ("↑/↓ channel | PgUp/PgDn history | Enter/i compose | m DM | N new channel "
-             "| P public channel | T trace | K show key | D delete | c contacts | g status "
+             "| P public channel | R resend | T trace | K show key | D delete | c contacts | g status "
              "| : command line | q quit"),
     "contacts": "↑/↓ select | Enter write DM | D delete | a active/all | r refresh | c/Esc back | q quit",
     "settings": ("n Name | t TX power | a Advert | A Flood advert | s Flood scope "
@@ -180,7 +180,7 @@ def run_tui(stdscr, engine):
     picker_key = None      # same as contacts_key
     status_msg = "Ready."
     last_result_seen_ts = 0.0
-    mentions_beeped = 0    # engine.mention_count we've already alerted for
+    alerts_beeped = 0      # engine.alert_count we've already beeped for
 
     while True:
         snap = engine.snapshot()
@@ -201,8 +201,8 @@ def run_tui(stdscr, engine):
             engine.mark_read(current_key)
             snap["unread_mentions"].discard(current_key)
         unread_mention_keys = snap["unread_mentions"]
-        if snap["mention_count"] > mentions_beeped:
-            mentions_beeped = snap["mention_count"]
+        if snap["alert_count"] > alerts_beeped:
+            alerts_beeped = snap["alert_count"]
             try:
                 curses.beep()
             except curses.error:
@@ -659,6 +659,18 @@ def run_tui(stdscr, engine):
         elif not is_int and key == "T" and view == "chat":
             status_msg = "Sending trace …"
             engine.submit(engine.action_send_trace())
+        elif not is_int and key == "R" and view == "chat":
+            unsent = next((m for m in reversed(snap["messages"].get(current_key, []))
+                           if m["kind"] == "out" and m["meta"].get("status") in ("failed", "unconfirmed")), None)
+            contact = contact_of(snap, current_key)
+            if not unsent:
+                status_msg = "Nothing to resend: no message marked with ⚠ in this chat."
+            elif is_dm(current_key) and not contact:
+                status_msg = "Cannot resend: the recipient is not in the contact list of the node."
+            else:
+                status_msg = f"Sending again: {unsent['text']}"
+                engine.submit(engine.action_resend(current_key, unsent, contact))
+                scroll_offset = 0
         elif not is_int and key == "K" and view == "chat":
             if current_key not in snap["channels"]:
                 status_msg = "Only channels have a key."

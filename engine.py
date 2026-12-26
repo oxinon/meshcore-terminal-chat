@@ -88,6 +88,7 @@ class MeshEngine:
         self.unread = {}               # key -> number of unread messages
         self.unread_mentions = set()   # keys with an unread @mention
         self.mention_count = 0         # mentions received since start
+        self.alert_count = 0           # messages worth a bell since start
         self.chat_ids = {}             # channel idx -> id in the history
         self._buffered_until = 0.0     # until then, incoming messages may be old ones
         self.dm_names = {}             # conversation -> last known name
@@ -176,7 +177,7 @@ class MeshEngine:
                 "flood_scope_name": self.flood_scope_name,
                 "unread": dict(self.unread),
                 "unread_mentions": set(self.unread_mentions),
-                "mention_count": self.mention_count,
+                "alert_count": self.alert_count,
                 "dm_names": dict(self.dm_names),
             }
 
@@ -218,9 +219,9 @@ class MeshEngine:
 
     def _append_message(self, key, kind, sender, text, meta=None, ts=None):
         """Chat messages are kept in the history, system notes are not.
-        Returns the message and its id in the history."""
+        Returns the message; its "id" in the history is None if not saved."""
         msg = {"ts": ts or time.time(), "kind": kind, "sender": clean_text(sender or "") or None,
-               "text": clean_text(text), "meta": meta or {}}
+               "text": clean_text(text), "meta": meta or {}, "id": None}
         with self.lock:
             self.messages[key].append(msg)
             if kind == "in":
@@ -228,19 +229,20 @@ class MeshEngine:
                 if msg["meta"].get("mention"):
                     self.unread_mentions.add(key)
                     self.mention_count += 1
+                if msg["meta"].get("mention") or (is_dm(key) and self.cfg["dm_bell"]):
+                    self.alert_count += 1
             chat_id = self._chat_id(key)
             if chat_id and kind != "sys":
-                return msg, self.history.add(chat_id, msg, kind == "in")
-        return msg, None
+                msg["id"] = self.history.add(chat_id, msg, kind == "in")
+        return msg
 
-    def _set_delivery(self, sent, status, note=""):
+    def _set_delivery(self, msg, status, note=""):
         """Status of an own message: pending, delivered, unconfirmed or
-        failed. `sent` is what _append_message returned."""
-        msg, message_id = sent
+        failed."""
         with self.lock:   # replaced, not changed: snapshots share the old one
             msg["meta"] = {**msg["meta"], "status": status, "note": note}
-            if message_id is not None:
-                self.history.set_meta(message_id, msg["meta"])
+            if msg["id"] is not None:
+                self.history.set_meta(msg["id"], msg["meta"])
 
     def _message_time(self, payload):
         """Live messages get the arrival time, because the clocks of other
@@ -779,6 +781,21 @@ class MeshEngine:
             return
         if result.type == EventType.ERROR:
             self._set_delivery(sent, "failed", f"send failed: {error_text(result)}")
+
+    async def action_resend(self, key, msg, contact=None):
+        """Sends an own message once more. It moves to the end of the chat
+        instead of appearing twice."""
+        with self.lock:
+            chat = self.messages.get(key, ())
+            if not any(m is msg for m in chat):
+                return   # already sent again
+            self.messages[key] = deque((m for m in chat if m is not msg), maxlen=MESSAGES_PER_CHAT)
+            if msg["id"] is not None:
+                self.history.delete_message(msg["id"])
+        if is_dm(key):
+            await self.action_send_dm(contact, msg["text"])
+        else:
+            await self.action_send_channel(key, msg["text"])
 
     async def action_send_dm(self, recipient, text):
         target_name = recipient.get("adv_name") or "?"

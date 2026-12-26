@@ -63,6 +63,7 @@ def load_config():
         "history_days": _number("MESHCORE_HISTORY_DAYS", 90, 0),
         "history_dms": os.environ.get("MESHCORE_HISTORY_DMS", "1").strip().lower() not in ("0", "no", "false", "off"),
         "history_file": os.path.expanduser(os.environ.get("MESHCORE_HISTORY_FILE", "").strip()) or default_path(),
+        "dm_bell": os.environ.get("MESHCORE_DM_BELL", "1").strip().lower() not in ("0", "no", "false", "off"),
         "status_interval_sec": _number("MESHCORE_STATUS_INTERVAL_SEC", 120, 1),
         # Extra names/nicknames that count as "you" in channel messages, on
         # top of the device's own name (always checked automatically).

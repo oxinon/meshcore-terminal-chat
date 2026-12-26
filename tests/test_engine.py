@@ -386,6 +386,30 @@ class EngineTest(unittest.TestCase):
 
         e = self.engine(port=1)
         self.assertEqual(status(bob), ["unconfirmed", "unconfirmed"])
+        e.stop()
+
+        # Sending again moves the message to the end, also in the file
+        self.node.no_ack = False
+        e = self.engine()
+        self.connected(e)
+        old = e.messages[bob][0]
+        for _ in range(2):   # the second time it is already gone
+            e.submit(e.action_resend(bob, old, e.contacts[0])).result(5)
+        self.assertTrue(wait_until(lambda: status(bob) == ["unconfirmed", "delivered"], 3), status(bob))
+        self.assertEqual([m["text"] for m in e.messages[bob]], ["two", "one"])
+        e.stop()
+        self.assertEqual([m["text"] for m in self.engine(port=1).messages[bob]], ["two", "one"])
+
+    def test_bell(self):
+        for setting, expected in (("1", 2), ("0", 1)):
+            os.environ["MESHCORE_DM_BELL"] = setting
+            e = engine.MeshEngine(config.load_config())    # not started
+            self.addCleanup(e.history.close)
+            e._append_message("dm:a", "in", "Anna", "hi")
+            e._append_message("dm:a", "out", "Me", "hi")
+            e._append_message(0, "in", None, "Eve: hi")
+            e._append_message(0, "in", None, "Eve: hi Me", {"mention": True})
+            self.assertEqual(e.alert_count, expected)
 
     def test_mention_ignores_sender_name(self):
         os.environ["MESHCORE_MENTION_NAMES"] = "Joe"
@@ -449,7 +473,7 @@ class HelperTest(unittest.TestCase):
             h.add("b", msg, False)
             h._db.execute("UPDATE messages SET saved_at = ? WHERE chat = 'a'", (time.time() - 91 * 86400,))
             h.prune()
-            self.assertEqual((h.load("a", 9)[0], h.load("b", 9)), ([], ([msg], 0, False)))
+            self.assertEqual((h.load("a", 9)[0], h.load("b", 9)), ([], ([{**msg, "id": 2}], 0, False)))
             h.close()
         self.assertNotEqual(history.channel_id("a", "00"), history.channel_id("a", "01"))
 

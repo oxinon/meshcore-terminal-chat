@@ -33,6 +33,7 @@ Controls — normal mode (chat view):
     m            Write a direct message to a contact
     N            Create a new channel (name, then optionally a custom key, then slot)
     P            Add a public channel (name 'Public' = the canonical one, any other name = a new topic channel)
+    R            Resend the latest message marked with ⚠ in this chat
     T            Send a trace (see which/how many repeaters answer)
     K            Show the selected channel's key (to share it)
     D            Delete the selected channel or conversation (with confirmation)

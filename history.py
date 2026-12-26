@@ -115,6 +115,9 @@ class History:
     def set_meta(self, message_id, meta):
         self._write("UPDATE messages SET meta = ? WHERE id = ?", (json.dumps(meta), message_id))
 
+    def delete_message(self, message_id):
+        self._write("DELETE FROM messages WHERE id = ?", (message_id,))
+
     def mark_read(self, chat):
         self._write("UPDATE messages SET unread = 0 WHERE chat = ? AND unread = 1", (chat,))
 
@@ -137,10 +140,10 @@ class History:
             if self._db is None:
                 return [], 0, False
             rows = self._db.execute(
-                "SELECT ts, kind, sender, text, meta, unread FROM messages "
+                "SELECT ts, kind, sender, text, meta, unread, id FROM messages "
                 "WHERE chat = ? ORDER BY id DESC LIMIT ?", (chat, limit)).fetchall()[::-1]
             messages = [{"ts": r[0], "kind": r[1], "sender": r[2], "text": r[3],
-                         "meta": json.loads(r[4])} for r in rows]
+                         "meta": json.loads(r[4]), "id": r[6]} for r in rows]
             mention = any(r[5] and m["meta"].get("mention") for r, m in zip(rows, messages))
             return messages, sum(r[5] for r in rows), mention
         return self._run(action, ([], 0, False))
