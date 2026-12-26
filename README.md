@@ -2,23 +2,7 @@
 
 A terminal chat client for [MeshCore](https://meshcore.co.uk/) nodes. No web server, no Docker stack, no account system — just connect to your MeshCore Companion-Radio node (e.g. a Heltec V4) over WiFi or USB and chat with your mesh directly from the terminal.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│ MESHCHAT · TestNode                                  CONNECTED  │
-│  Verbunden.   🔋 3.9V (~67%)   TX 20/22dBm   Kontakte: 4         │
-│ ┌ Channels ───────────────────────────────────────────────────┐ │
-│ │  #Public              Anyone around tonight?                │ │
-│ │  #webchat              ...                                  │ │
-│ │  🔒 DMs                (an Alice) Hallo Alice                │ │
-│ └───────────────────────────────────────────────────────────────┘
-│ ┌ Chat: #Public ──────────────────────────────────────────────┐ │
-│ │ 21:04 📡 Anyone around tonight?  📶SNR7.5/RSSI-90/2h         │ │
-│ │ 21:05 » Ich: on my way                                      │ │
-│ └───────────────────────────────────────────────────────────────┘
-│  Bereit.                                                         │
-│  ↑/↓ Channel   PgUp/PgDn Scroll   Enter/i Write   m DM   q Quit  │
-└─────────────────────────────────────────────────────────────────┘
-```
+![meshchat with channel list and chat (demo data)](docs/screenshot.png)
 
 It talks to the node directly over the network (TCP) or USB-serial using the [`meshcore`](https://pypi.org/project/meshcore/) Python library — the same library a small helper agent (`bridge.py`) previously used to relay messages into a separate web chat. `meshchat` folds that same functionality straight into a single terminal app, so there's nothing else to run.
 
@@ -60,7 +44,7 @@ Not included: a location/map view — not very useful in a terminal, so it was l
 **Quick start on Ubuntu/Debian (current releases):**
 
 ```bash
-git clone <this-repo-url>
+git clone <this-repo-url> meshchat
 cd meshchat
 ./install.sh
 ```
@@ -76,7 +60,7 @@ It's safe to re-run any time; every step is idempotent.
 **Manual install** (or on other distros):
 
 ```bash
-git clone <this-repo-url>
+git clone <this-repo-url> meshchat
 cd meshchat
 python3 -m venv venv
 source venv/bin/activate
