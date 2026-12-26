@@ -23,7 +23,7 @@ It talks to the node directly over the network (TCP) or USB-serial using the [`m
 - **Device settings from the terminal** — rename the node, adjust TX power, or reboot it (with an explicit confirmation prompt) — all sent over the same connection.
 - **Automatic reconnect** — a lost connection (USB unplugged, WiFi gone, node rebooted) is detected and rebuilt automatically with exponential backoff. Over the network a heartbeat notices a dead link within about 30 seconds. Press `r` to retry right away.
 - **Command line of the node** — press `:` to run MeshCore's own CLI commands (firmware 1.18+). See [Command line](#command-line).
-- **Message history** — messages survive a restart and are kept for 90 days in a local file. Unread messages are counted per channel. See [Message history](#message-history).
+- **Message history** — messages survive a restart and are kept for 90 days in a local file. Unread messages are counted per chat, and a line marks where they start. See [Message history](#message-history).
 
 Not included: a location/map view — not very useful in a terminal, so it was left out on purpose.
 
@@ -142,7 +142,9 @@ The connection from `.env` can be overridden for a single run:
 | Key | Action |
 |---|---|
 | `↑` / `↓` | Select channel or conversation |
-| `PgUp` / `PgDn` | Scroll chat history |
+| `PgUp` / `PgDn` | Scroll the chat, further back through all saved messages. New messages do not move the view, they are counted in the title |
+| `End` | Back to the latest message |
+| `/` | Search all chats; `Enter` shows the selected result in its chat |
 | `Enter` / `i` | Write a message to the selected channel or conversation (enters insert mode) |
 | `m` | Write a direct message to a contact |
 | `N` | Create a new channel — asks for a name, then optionally a 32-hex-character secret key (leave empty to auto-derive one from the name, "hashtag channel" style — see note below), then which channel **slot** to use (shows the currently free ones; leave empty to auto-pick the first free one) |
@@ -209,6 +211,7 @@ Channel and direct messages are stored in `~/.local/share/meshchat/history.db` a
 | `config.py` | Settings from `.env` |
 | `engine.py` | Connection to the node, all actions on it |
 | `ui.py` | Screen and keys |
+| `chatview.py` | Message list: layout, scrolling, paging through the history |
 | `logic.py` | Rules shared by both: message limits, contact selection, risky commands |
 | `history.py` | Saved messages (SQLite) |
 | `textutil.py` | Text width, wrapping, input line |

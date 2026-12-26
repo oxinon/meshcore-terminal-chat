@@ -187,18 +187,39 @@ class MeshEngine:
             return key if self.cfg["history_dms"] else None
         return self.chat_ids.get(key)
 
+    @staticmethod
+    def _clean(messages):
+        """Saved messages may come from a version that did not clean them."""
+        for m in messages:
+            m["sender"], m["text"] = clean_text(m["sender"] or "") or None, clean_text(m["text"])
+        return messages
+
+    def history_page(self, key, before=None, after=None, limit=200):
+        """Saved messages of a chat right before/after a message id."""
+        with self.lock:
+            chat_id = self._chat_id(key)
+        return self._clean(self.history.page(chat_id, before, after, limit)) if chat_id else []
+
+    def search(self, query, limit=200):
+        """[(key, message)], newest first, from all chats that are listed."""
+        with self.lock:
+            chats = {self._chat_id(key): key for key in [*self.channels, *filter(is_dm, self.messages)]}
+            chats.pop(None, None)
+            unsaved = [(key, m) for key, chat in self.messages.items() for m in chat
+                       if m["id"] is None and m["kind"] != "sys" and query.casefold() in m["text"].casefold()]
+        saved = [(chats[chat_id], m) for chat_id, m in self.history.search(query, list(chats), limit)]
+        self._clean([m for _, m in saved])
+        return sorted(saved + unsaved, key=lambda x: x[1]["ts"], reverse=True)[:limit]
+
     def _load_history(self, key, chat_id):
         """Call with self.lock held (or before the thread is started)."""
         messages, unread, mention = self.history.load(chat_id, MESSAGES_PER_CHAT)
-        for m in messages:   # may have been saved by a version that did not clean them
-            m["sender"], m["text"] = clean_text(m["sender"] or "") or None, clean_text(m["text"])
+        self._clean(messages)
         self.messages[key] = deque(messages, maxlen=MESSAGES_PER_CHAT)
         for m in messages:
             name = m["sender"] if m["kind"] == "in" else m["meta"].get("to")
             if is_dm(key) and name:
                 self.dm_names[key] = name
-            if m["meta"].get("status") == "pending":   # meshchat was closed before the answer came
-                m["meta"].update(status="unconfirmed", note="no confirmation")
         self._forget_unread(key)
         if unread:
             self.unread[key] = unread

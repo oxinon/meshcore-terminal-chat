@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import chatview  # noqa: E402
 import config  # noqa: E402
 import engine  # noqa: E402
 import history  # noqa: E402
@@ -400,6 +401,53 @@ class EngineTest(unittest.TestCase):
         e.stop()
         self.assertEqual([m["text"] for m in self.engine(port=1).messages[bob]], ["two", "one"])
 
+    def test_search_and_paging(self):
+        e = engine.MeshEngine(config.load_config())    # not started
+        self.addCleanup(e.history.close)
+        e.channels, e.chat_ids = {0: "Public"}, {0: "ch:x"}
+        with mock.patch.object(e.history, "prune"):
+            for i in range(700):
+                e._append_message(0, "in", None, f"Eve: m{i}")
+        e._append_message("dm:a", "out", "Me", "GRÜSSE an 100%")
+        e._append_message("dm:a", "sys", None, "grüsse")
+        e.history.add("ch:deleted", {**e.messages[0][0], "text": "grüsse"}, False)
+        self.assertEqual([(k, m["text"]) for k, m in e.search("grüsse")], [("dm:a", "GRÜSSE an 100%")])
+        self.assertEqual(e.search("%x"), [])
+        self.assertEqual([m["text"] for _, m in e.search("m69", 3)], ["Eve: m699", "Eve: m698", "Eve: m697"])
+        live = list(e.messages[0])
+        self.assertEqual([m["text"] for m in e.history_page(0, before=live[0]["id"], limit=2)], ["Eve: m398", "Eve: m399"])
+        self.assertEqual([m["text"] for m in e.history_page(0, after=live[0]["id"], limit=2)], ["Eve: m401", "Eve: m402"])
+
+        # Scroll all the way up and down again: every message, none twice
+        def seen(pane, delta):
+            result = []
+            for _ in range(400):
+                lines = [x[0].split("Eve: ")[1] for x in pane.layout(list(e.messages[0]), 80, 10)]
+                result += [x for x in lines if x not in result]
+                pane.scroll(delta)
+            return lines, result
+        pane = chatview.ChatPane(e)
+        pane.open(0)
+        lines, result = seen(pane, -5)
+        self.assertEqual((lines[0], len(result)), ("m0", 700))
+        lines, result = seen(pane, 5)
+        self.assertEqual((lines[-1], result), ("m699", [f"m{i}" for i in range(700)]))
+        self.assertTrue(pane.at_end and pane.archive is None)
+
+        # Jump to a search result far back, and to one that is still in memory
+        for text in ("m100", "m650", "m0", "m699"):
+            hit = next(m for _, m in e.search(text) if m["text"] == "Eve: " + text)
+            pane.jump(0, hit)
+            lines = pane.layout(list(e.messages[0]), 80, 10)
+            self.assertEqual([x[0].split("Eve: ")[1] for x in lines if x[1] == "found"], [text])
+            self.assertEqual(len(lines), 10)
+
+        # Messages that are not saved are found as well
+        os.environ["MESHCORE_HISTORY_DAYS"] = "0"
+        e = engine.MeshEngine(config.load_config())
+        e._append_message("dm:a", "in", "Anna", "Hallo")
+        self.assertEqual([k for k, _ in e.search("hallo")], ["dm:a"])
+
     def test_bell(self):
         for setting, expected in (("1", 2), ("0", 1)):
             os.environ["MESHCORE_DM_BELL"] = setting
@@ -543,6 +591,43 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(logic.chat_rows([0], messages, "dm:new", 0)[0][1], "dm:new")        # nothing written yet
         full = {"dm:abcdef": [{"ts": 1}]}
         self.assertEqual(logic.chat_rows([0], full, "dm:abc", 0), ([0, "dm:abcdef", "SYSTEM"], 1))
+
+    def test_calm_scrolling(self):
+        def msg(i, kind="in"):
+            return {"ts": time.time(), "kind": kind, "sender": None, "text": f"m{i}", "meta": {}, "id": None}
+        pane = chatview.ChatPane(mock.Mock(history_page=lambda *a, **k: []))
+        messages = [msg(i) for i in range(30)]
+        show = lambda: [x[0].split()[-1] for x in pane.layout(messages, 40, 5)]
+        kinds = lambda: [x[1] for x in pane.layout(messages, 40, 5)]
+        pane.open(0)
+        self.assertTrue(pane.see(messages, 2))
+        self.assertEqual(pane.layout(messages, 40, 5)[2][:2], ("── new ──", "new"))    # before the 2 new ones
+        messages.append(msg(30))
+        self.assertTrue(pane.see(messages, 1))        # the end is in view: no new line for each message
+        self.assertEqual((show()[-1], kinds().count("new")), ("m30", 1))
+
+        pane.scroll(-5)
+        before = show()
+        messages.append(msg(31))
+        self.assertFalse(pane.see(messages, 1))       # stays unread, view does not move
+        self.assertEqual(show(), before)
+        del messages[:3]                              # the oldest ones are dropped
+        self.assertEqual(show(), before)
+        pane.scroll(-500)
+        self.assertEqual(show()[0], "m3")
+        del messages[:3]                              # the top one itself is gone
+        self.assertEqual(show()[0], "m6")
+        for _ in range(9):
+            pane.scroll(5)
+        self.assertEqual((show()[-1], pane.at_end), ("m31", True))
+        self.assertEqual(kinds(), ["in", "in", "in", "new", "in"])
+        self.assertTrue(pane.see(messages, 1))
+        pane.open(1)
+        self.assertIsNone(pane.divider)
+        messages.clear()
+        pane.scroll(-5)
+        self.assertEqual(show(), [])
+        pane.scroll(-5)
 
     def test_edit_line(self):
         import curses

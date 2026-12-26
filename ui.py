@@ -2,6 +2,7 @@
 import curses
 import time
 
+from chatview import DELIVERY_MARKS, ChatPane
 from config import connection_label
 from logic import (
     SYSTEM_KEY,
@@ -44,9 +45,10 @@ def safe_addstr(stdscr, y, x, text, attr=0):
 # terminal width at render time (see run_tui) instead of being silently
 # cut off when the window is narrow.
 HINTS = {
-    "chat": ("↑/↓ channel | PgUp/PgDn history | Enter/i compose | m DM | N new channel "
+    "chat": ("↑/↓ channel | PgUp/PgDn/End scroll | / search | Enter/i compose | m DM | N new channel "
              "| P public channel | R resend | T trace | K show key | D delete | c contacts | g status "
              "| : command line | q quit"),
+    "search": "↑/↓ select | Enter show in chat | / new search | Esc back | q quit",
     "contacts": "↑/↓ select | Enter write DM | D delete | a active/all | r refresh | c/Esc back | q quit",
     "settings": ("n Name | t TX power | a Advert | A Flood advert | s Flood scope "
                  "| r Reboot | : command line | g/Esc back | q quit"),
@@ -68,62 +70,6 @@ def draw_box(stdscr, y, x, h, w, title=None, border_pair=3):
         pass
 
 
-DELIVERY_MARKS = {"pending": "…", "delivered": "✓", "unconfirmed": "⚠", "failed": "⚠"}
-
-
-def format_message_line(m, key):
-    ts_str = time.strftime("%H:%M", time.localtime(m["ts"]))
-    kind = m["kind"]
-    meta = m.get("meta") or {}
-    is_mention = kind == "in" and bool(meta.get("mention"))
-    if kind == "out":
-        head = f"{ts_str} » {m.get('sender') or 'Me'}: "
-    elif kind == "sys":
-        head = f"{ts_str} ℹ "
-    else:
-        icon = "🔔" if is_mention else ("🔒" if is_dm(key) else "📡")
-        sender = m.get("sender")
-        head = f"{ts_str} {icon} " + (f"{sender}: " if sender else "")
-
-    sig = ""
-    have_snr = meta.get("snr") is not None
-    have_rssi = meta.get("rssi") is not None
-    have_hops = meta.get("path_len") is not None
-    if have_snr or have_rssi or have_hops:
-        parts = []
-        if have_snr:
-            parts.append(f"SNR{meta['snr']}")
-        if have_rssi:
-            parts.append(f"RSSI{meta['rssi']}")
-        if have_hops:
-            hops = meta["path_len"]
-            parts.append("direct" if hops in (-1, 255) else f"{hops}h")
-        sig = "  📶" + "/".join(parts)
-
-    status = meta.get("status")
-    if status in DELIVERY_MARKS:
-        sig += f"  {DELIVERY_MARKS[status]} {meta.get('note') or ''}".rstrip()
-        if status in ("unconfirmed", "failed"):
-            kind = status
-    return head + m["text"] + sig, ("mention" if is_mention else kind)
-
-
-def wrap_messages(messages, key, width):
-    lines = []
-    width = max(10, width)
-    last_day = time.strftime("%Y-%m-%d")   # no separator if everything is from today
-    for m in messages:
-        day = time.strftime("%Y-%m-%d", time.localtime(m["ts"]))
-        if day != last_day:
-            lines.append((f"── {day} ──", "date"))
-            last_day = day
-        text, kind = format_message_line(m, key)
-        wrapped = wrap_by_width(text, width) or [text]
-        for line in wrapped:
-            lines.append((line, kind))
-    return lines
-
-
 def contact_of(snap, key):
     """The contact of a conversation, None if it is not in the contact list."""
     return next((c for c in snap["contacts"] if dm_key(c.get("public_key")) == key), None)
@@ -140,7 +86,7 @@ def chat_name(snap, key):
 
 def kind_pair(kind):
     return {"out": 5, "sys": 6, "in": 8, "mention": 9, "date": 3,
-            "unconfirmed": 6, "failed": 7}.get(kind, 8)
+            "unconfirmed": 6, "failed": 7, "new": 7, "found": 4}.get(kind, 8)
 
 
 def run_tui(stdscr, engine):
@@ -163,13 +109,14 @@ def run_tui(stdscr, engine):
 
     selected_idx = 0
     selected_key = None    # selected chat, None = nothing chosen yet, show the first row
-    scroll_offset = 0
+    pane = ChatPane(engine)
+    search_query, search_results, search_selected = "", [], 0
     channels_scroll = 0
     contacts_scroll = 0
     contacts_selected = 0
     contacts_key = None    # public key of the selected contact, None = go by the row
     contacts_show_all = False
-    view = "chat"          # chat | contacts | settings | cli (always in insert mode)
+    view = "chat"          # chat | contacts | settings | search | cli (always in insert mode)
     mode = "normal"        # normal | insert
     insert_target = None   # ("channel", key) | ("dm_target",) | ("dm_text", contact) | ("settings_name",) | ("settings_txpower",)
     input_buffer = ""
@@ -196,10 +143,17 @@ def run_tui(stdscr, engine):
             last_result_seen_ts = lr["ts"]
             status_msg = ("✓ " if lr["ok"] else "✗ ") + lr["msg"]
 
-        # The channel currently being viewed counts as read immediately.
-        if view == "chat" and selected_key is not None and snap["unread"].pop(current_key, 0):
-            engine.mark_read(current_key)
-            snap["unread_mentions"].discard(current_key)
+        # The chat being viewed counts as read, unless scrolled up.
+        if view == "chat":
+            pane.open(current_key)
+            unread = snap["unread"].get(current_key, 0)
+            if (selected_key is not None and unread
+                    and pane.see(snap["messages"].get(current_key, []), unread)):
+                engine.mark_read(current_key)
+                del snap["unread"][current_key]
+                snap["unread_mentions"].discard(current_key)
+        else:
+            pane.leave()
         unread_mention_keys = snap["unread_mentions"]
         if snap["alert_count"] > alerts_beeped:
             alerts_beeped = snap["alert_count"]
@@ -305,21 +259,30 @@ def run_tui(stdscr, engine):
 
             chat_top = content_top + channels_h + 1
             chat_h = max(4, content_bottom - chat_top)
-            title = chat_name(snap, current_key)
-            draw_box(stdscr, chat_top, 1, chat_h, box_w, title=truncate_to_width(f"Chat: {title}", box_w - 6))
+            chat_title = f"Chat: {chat_name(snap, current_key)}"
+            visible_lines = pane.layout(snap["messages"].get(current_key, []), box_w - 4, chat_h - 2)
+            if not pane.at_end:
+                unread = snap["unread"].get(current_key, 0)
+                chat_title += f"   ▼ {unread} new, End = latest" if unread else "   ▼ End = latest"
+            draw_box(stdscr, chat_top, 1, chat_h, box_w, title=truncate_to_width(chat_title, box_w - 6))
+            for i, (line, kind, _) in enumerate(visible_lines):
+                attr = curses.color_pair(kind_pair(kind)) | (curses.A_BOLD if kind in ("mention", "new") else 0)
+                safe_addstr(stdscr, chat_top + 1 + i, 3, line, attr)
 
-            lines = wrap_messages(snap["messages"].get(current_key, []), current_key, box_w - 4)
-            visible = chat_h - 2
-            total = len(lines)
-            scroll_offset = max(0, min(scroll_offset, max(0, total - visible)))
-            start = max(0, total - visible - scroll_offset)
-            end = start + visible
-            for i, (line, kind) in enumerate(lines[start:end]):
-                try:
-                    attr = curses.color_pair(kind_pair(kind)) | (curses.A_BOLD if kind == "mention" else 0)
-                    stdscr.addstr(chat_top + 1 + i, 3, line[:box_w - 4], attr)
-                except curses.error:
-                    pass
+        elif view == "search":
+            draw_box(stdscr, content_top, 1, content_h, box_w, title=truncate_to_width(
+                f"Search: {search_query} ({len(search_results)}{'+' if len(search_results) >= 200 else ''})", box_w - 6))
+            search_selected = max(0, min(search_selected, len(search_results) - 1))
+            rows = content_h - 2
+            first = max(0, search_selected - rows + 1)
+            if not search_results:
+                safe_addstr(stdscr, content_top + 1, 3, "Nothing found.", curses.color_pair(6))
+            for i, (key, m) in enumerate(search_results[first:first + rows]):
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(m["ts"]))
+                chat = fit_to_width(chat_name(snap, key), 18)
+                line = f" {when}  {chat}  {'» ' if m['kind'] == 'out' else ''}{m['text']}"
+                safe_addstr(stdscr, content_top + 1 + i, 2, fit_to_width(line, box_w - 2),
+                            curses.color_pair(4) | curses.A_BOLD if first + i == search_selected else curses.color_pair(8))
 
         elif view == "contacts":
             now_ts = time.time()
@@ -455,6 +418,7 @@ def run_tui(stdscr, engine):
                 "dm_target": "To (type to search): ",
                 "dm_text": f"Message to {insert_target[1].get('adv_name') or '?'}: "
                            if insert_target[0] == "dm_text" else "",
+                "search": "Search all chats: ",
                 "cli": "» ",
                 "cli_confirm": "Really run this command? [y/N] ",
                 "settings_name": "New device name: ",
@@ -486,6 +450,8 @@ def run_tui(stdscr, engine):
                 hint = f"{used}/{limit} bytes   {hint}"
                 if used > limit:
                     hint, hint_pair = f"{used}/{limit} bytes - too long, please shorten   Esc to cancel", 7
+            if insert_target[0] == "search":
+                hint = "Enter search   Esc cancel"
             if insert_target[0] == "dm_target":
                 hint = "↑/↓ choose   Enter select   Esc cancel"
             prompt = truncate_to_width(prompt, max(10, w - 24))
@@ -544,8 +510,15 @@ def run_tui(stdscr, engine):
                     if candidates:
                         insert_target = ("dm_text", candidates[picker_selected])
                         input_buffer = ""
-                        view, scroll_offset = "chat", 0
+                        view = "chat"
+                        pane.to_end()
                         selected_key = dm_key(candidates[picker_selected].get("public_key"))
+                    continue
+                if target[0] == "search":
+                    mode, insert_target, input_buffer = "normal", None, ""
+                    if text:
+                        view, search_query, search_selected = "search", text, 0
+                        search_results = engine.search(text)
                     continue
                 if target[0] == "new_channel_name" and text:
                     insert_target = ("new_channel_secret", text)
@@ -585,7 +558,7 @@ def run_tui(stdscr, engine):
                 mode = "normal"
                 insert_target = None
                 input_buffer = ""
-                scroll_offset = 0
+                pane.to_end()
             elif insert_target[0] == "cli_confirm" and key in (27, "\x1b"):
                 insert_target, input_buffer, input_pos = ("cli",), "", None
             elif (is_int and key == 27) or key == "\x1b":
@@ -619,18 +592,22 @@ def run_tui(stdscr, engine):
         picker_selected, picker_key = 0, None
         if is_int and key in (curses.KEY_UP,) and view == "chat":
             selected_key = combined_keys[(selected_idx - 1) % len(combined_keys)]
-            scroll_offset = 0
         elif is_int and key in (curses.KEY_DOWN,) and view == "chat":
             selected_key = combined_keys[(selected_idx + 1) % len(combined_keys)]
-            scroll_offset = 0
         elif is_int and key in (curses.KEY_UP,) and view == "contacts":
             contacts_selected, contacts_key = max(0, contacts_selected - 1), None
         elif is_int and key in (curses.KEY_DOWN,) and view == "contacts":
             contacts_selected, contacts_key = contacts_selected + 1, None
         elif is_int and key == curses.KEY_PPAGE and view == "chat":
-            scroll_offset += 5
+            pane.scroll(-5)
+        elif is_int and key == curses.KEY_END and view == "chat":
+            pane.to_end()
+        elif is_int and key in (curses.KEY_UP, curses.KEY_DOWN) and view == "search":
+            search_selected += 1 if key == curses.KEY_DOWN else -1
+        elif not is_int and key == "/" and view in ("chat", "search"):
+            mode, insert_target, input_buffer = "insert", ("search",), ""
         elif is_int and key == curses.KEY_NPAGE and view == "chat":
-            scroll_offset = max(0, scroll_offset - 5)
+            pane.scroll(5)
         elif (not is_int and key in ("\n", "\r", "i")) or (is_int and key in (10, 13, curses.KEY_ENTER)):
             if view == "chat":
                 if current_key == SYSTEM_KEY:
@@ -643,12 +620,20 @@ def run_tui(stdscr, engine):
                         status_msg = "Cannot reply: the sender is not in the contact list of the node."
                 else:
                     mode, insert_target, input_buffer = "insert", ("channel", current_key), ""
+            elif view == "search" and search_results:
+                found_key, found = search_results[search_selected]
+                if found_key in snap["channels"] or snap["messages"].get(found_key):
+                    view, selected_key = "chat", found_key
+                    pane.jump(found_key, found)
+                else:
+                    status_msg = "This chat has been deleted."
             elif view == "contacts" and snap["contacts"]:
                 contacts_sorted = contacts_for_view(snap["contacts"], engine.cfg, contacts_show_all)
                 if 0 <= contacts_selected < len(contacts_sorted):
                     contact = contacts_sorted[contacts_selected]
                     view = "chat"
-                    selected_key, scroll_offset = dm_key(contact.get("public_key")), 0
+                    selected_key = dm_key(contact.get("public_key"))
+                    pane.to_end()
                     mode, insert_target, input_buffer = "insert", ("dm_text", contact), ""
         elif not is_int and key == "m":
             mode, insert_target, input_buffer = "insert", ("dm_target",), ""
@@ -670,7 +655,7 @@ def run_tui(stdscr, engine):
             else:
                 status_msg = f"Sending again: {unsent['text']}"
                 engine.submit(engine.action_resend(current_key, unsent, contact))
-                scroll_offset = 0
+                pane.to_end()
         elif not is_int and key == "K" and view == "chat":
             if current_key not in snap["channels"]:
                 status_msg = "Only channels have a key."

@@ -23,12 +23,13 @@ History is kept in a local, unencrypted SQLite file that only your user
 can read (see history.py and MESHCORE_HISTORY_* in .env).
 
 Files: config.py (settings), engine.py (connection and actions), ui.py
-(screen and keys), logic.py (rules shared by both), history.py (saved
+(screen and keys), chatview.py (message list), logic.py (rules shared by both), history.py (saved
 messages), textutil.py (text width and editing).
 
 Controls — normal mode (chat view):
     Up / Down    Select channel or conversation
-    PgUp/PgDn    Scroll history
+    PgUp/PgDn    Scroll, also through older saved messages; End = latest
+    /            Search all chats
     Enter / i    Compose a message (insert mode)
     m            Write a direct message to a contact
     N            Create a new channel (name, then optionally a custom key, then slot)

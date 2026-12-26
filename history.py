@@ -55,6 +55,18 @@ class History:
             db.execute("CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, id)")
         self._db = db
         self._split_dms()
+        self._close_pending()
+
+    def _close_pending(self):
+        """Messages still waiting for a confirmation when meshchat was closed."""
+        rows = self._db.execute("SELECT id, meta FROM messages WHERE kind = 'out' "
+                                "AND meta LIKE '%\"pending\"%'").fetchall()
+        with self._db:
+            for row_id, meta in rows:
+                meta = json.loads(meta)
+                if meta.get("status") == "pending":
+                    meta.update(status="unconfirmed", note="no confirmation")
+                    self._db.execute("UPDATE messages SET meta = ? WHERE id = ?", (json.dumps(meta), row_id))
 
     def _split_dms(self):
         """Earlier versions kept all direct messages in one chat "DM". Moves
@@ -134,18 +146,50 @@ class History:
             return [r[0] for r in self._db.execute("SELECT DISTINCT chat FROM messages WHERE chat LIKE 'dm:%'")]
         return self._run(action, [])
 
+    _COLUMNS = "ts, kind, sender, text, meta, id"
+
+    @staticmethod
+    def _message(row):
+        return {"ts": row[0], "kind": row[1], "sender": row[2], "text": row[3],
+                "meta": json.loads(row[4]), "id": row[5]}
+
+    def page(self, chat, before=None, after=None, limit=200):
+        """The messages right before or right after an id, oldest first."""
+        def action():
+            if self._db is None:
+                return []
+            limits, order = ("id < ?", "DESC") if before is not None else ("id > ?", "ASC")
+            rows = self._db.execute(
+                f"SELECT {self._COLUMNS} FROM messages WHERE chat = ? AND {limits} ORDER BY id {order} LIMIT ?",
+                (chat, before if before is not None else after, limit)).fetchall()
+            return [self._message(r) for r in (rows[::-1] if before is not None else rows)]
+        return self._run(action, [])
+
+    def search(self, query, chats, limit):
+        """[(chat, message)], newest first. Ignores case, also of umlauts."""
+        query = query.casefold()
+        def action():
+            if self._db is None or not chats:
+                return []
+            self._db.create_function("contains_query", 1, lambda text: query in text.casefold())
+            rows = self._db.execute(
+                f"SELECT {self._COLUMNS}, chat FROM messages WHERE kind != 'sys' "
+                f"AND chat IN ({','.join('?' * len(chats))}) AND contains_query(text) "
+                "ORDER BY id DESC LIMIT ?", (*chats, limit)).fetchall()
+            return [(r[-1], self._message(r)) for r in rows]
+        return self._run(action, [])
+
     def load(self, chat, limit):
         """Returns (messages oldest first, number of unread, any unread mention)."""
         def action():
             if self._db is None:
                 return [], 0, False
             rows = self._db.execute(
-                "SELECT ts, kind, sender, text, meta, unread, id FROM messages "
+                f"SELECT {self._COLUMNS}, unread FROM messages "
                 "WHERE chat = ? ORDER BY id DESC LIMIT ?", (chat, limit)).fetchall()[::-1]
-            messages = [{"ts": r[0], "kind": r[1], "sender": r[2], "text": r[3],
-                         "meta": json.loads(r[4]), "id": r[6]} for r in rows]
-            mention = any(r[5] and m["meta"].get("mention") for r, m in zip(rows, messages))
-            return messages, sum(r[5] for r in rows), mention
+            messages = [self._message(r) for r in rows]
+            mention = any(r[-1] and m["meta"].get("mention") for r, m in zip(rows, messages))
+            return messages, sum(r[-1] for r in rows), mention
         return self._run(action, ([], 0, False))
 
     def close(self):
