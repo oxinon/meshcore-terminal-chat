@@ -10,20 +10,20 @@ It talks to the node directly over the network (TCP) or USB-serial using the [`m
 
 - **Automatic channel discovery** — on start, meshchat asks the node for every configured mesh channel and adds it to the UI automatically. No manual mapping needed, and a periodic rescan picks up channels added later without a restart.
 - **Channel chat** — read and send messages on any discovered channel.
-- **Direct messages** — pick the recipient from a searchable list (recent conversations first).
-- **Contact list** — see recently active contacts with last-seen time and hop count, jump straight into a DM with one keypress, or remove a contact you no longer need (with confirmation).
+- **Direct messages** — every contact has a conversation of its own in the chat list, the latest first. Pick the recipient of a new one from a searchable list.
+- **Contact list** — see recently active contacts with last-seen time and hop count, updated automatically as adverts come in, jump straight into a DM with one keypress, or remove a contact you no longer need (with confirmation).
 - **Signal quality badges** — incoming messages show hop count (or "direct") whenever the firmware reports it, plus SNR/RSSI when available.
 - **Send an advert** — announce your node to the mesh on demand, either zero-hop (direct neighbors only) or flood (network-wide), right from the settings view.
 - **Create and delete channels** — add a new mesh channel on the fly (meshchat finds a free slot on the node automatically), optionally with your own 16-byte secret key (entered as 32 hex characters) instead of the auto-derived one, or remove a channel (with an explicit confirmation prompt, since it's not reversible without re-adding it). You can also reveal an existing channel's key at any time, e.g. to share it with someone else.
 - **Add the real Public channel** — one keypress (`P`) adds MeshCore's actual world-shared `#Public` channel with its correct fixed key, distinct from a same-named "hashtag" channel (which would use a different, name-derived key and end up isolated from everyone else's Public channel).
 - **Flood scope** — set the device's default flood scope (`MESHCORE_FLOOD_SCOPE` in `.env`, or live via the settings view) so repeaters with scope filtering enabled will actually forward your traffic instead of silently dropping it.
-- **Delivery confirmation** — direct messages show a `✓ Delivered` line with hop/repeater count and round-trip time once the recipient's ACK arrives (or a timeout warning if it doesn't). Channel messages have no such ACK (they're broadcasts), so instead there's a `T` hotkey to send a network trace and see which/how many repeaters currently answer for you.
-- **@mention highlighting** — an incoming channel message that contains your device name (or an alias, see `MESHCORE_MENTION_NAMES` below) is highlighted in the chat, marked with a 🔔 in the channel list and in the header, and triggers a terminal bell — so you don't scroll past it in a busy channel. Client-side detection (plain whole-word, case-insensitive text search, with or without a leading `@`) since MeshCore's protocol has no structured mention concept.
+- **Delivery confirmation** — a direct message shows its status right behind the text: `…` while waiting, `✓` with route and round-trip time once the recipient's ACK arrives, `⚠` if there was no confirmation or sending failed. Channel messages have no such ACK (they're broadcasts), so instead there's a `T` hotkey to send a network trace and see which/how many repeaters currently answer for you.
+- **@mention highlighting** — an incoming channel message that contains your device name (or an alias, see `MESHCORE_MENTION_NAMES` below) is highlighted in the chat, marked with a 🔔 in the channel list and in the header, and triggers a terminal bell — so you don't scroll past it in a busy channel. Client-side detection (plain whole-word, case-insensitive text search, with or without a leading `@`, ignoring the sender's name) since MeshCore's protocol has no structured mention concept.
 - **Live device status** — node name, battery voltage with a rough percentage estimate, radio parameters (frequency/bandwidth/SF/CR), TX power, and known-contact count, refreshed automatically.
 - **Device settings from the terminal** — rename the node, adjust TX power, or reboot it (with an explicit confirmation prompt) — all sent over the same connection.
 - **Automatic reconnect** — a lost connection (USB unplugged, WiFi gone, node rebooted) is detected and rebuilt automatically with exponential backoff. Over the network a heartbeat notices a dead link within about 30 seconds. Press `r` to retry right away.
 - **Command line of the node** — press `:` to run MeshCore's own CLI commands (firmware 1.18+). See [Command line](#command-line).
-- **Message history** — messages survive a restart and are kept for 90 days in a local file. Unread messages are counted per channel. See [Message history](#message-history).
+- **Message history** — messages survive a restart and are kept for 90 days in a local file. Unread messages are counted per chat, and a line marks where they start. See [Message history](#message-history).
 
 Not included: a location/map view — not very useful in a terminal, so it was left out on purpose.
 
@@ -94,6 +94,7 @@ cp .env.example .env
 | `MESHCORE_HISTORY_DAYS` | `90` | How many days messages are kept; `0` = no history |
 | `MESHCORE_HISTORY_DMS` | `1` | `0` = do not save direct messages |
 | `MESHCORE_HISTORY_FILE` | `~/.local/share/meshchat/history.db` | Where the history is stored |
+| `MESHCORE_DM_BELL` | `1` | `0` = no terminal bell for new direct messages (mentions in channels always ring) |
 | `MESHCORE_STATUS_INTERVAL_SEC` | `120` | How often the device status panel refreshes (at least every 15 seconds over the network) |
 | `MESHCORE_REGION_NAME` | *(empty)* | Purely informational label shown in the settings view (e.g. `EU868`) — not used to derive radio parameters |
 | `MESHCORE_REGION_FREQ` / `_BW` / `_SF` / `_CR` | *(empty)* | Optional radio parameters (frequency in MHz, bandwidth in kHz, spreading factor, coding rate) applied once at startup via `set_radio()`. **Only applied if all four are set** — otherwise the node's current radio config is left untouched. `meshcore` has no named "region" command; the presets in the official app (EU868, US915, ...) just call `set_radio()` with concrete numbers under the hood, so fill these in with values you already know are correct for your local mesh (e.g. read off the app's "Choose Preset" screen) rather than guessing. |
@@ -140,15 +141,18 @@ The connection from `.env` can be overridden for a single run:
 
 | Key | Action |
 |---|---|
-| `↑` / `↓` | Select channel |
-| `PgUp` / `PgDn` | Scroll chat history |
-| `Enter` / `i` | Write a message (enters insert mode) |
+| `↑` / `↓` | Select channel or conversation |
+| `PgUp` / `PgDn` | Scroll the chat, further back through all saved messages. New messages do not move the view, they are counted in the title |
+| `End` | Back to the latest message |
+| `/` | Search all chats; `Enter` shows the selected result in its chat |
+| `Enter` / `i` | Write a message to the selected channel or conversation (enters insert mode) |
 | `m` | Write a direct message to a contact |
 | `N` | Create a new channel — asks for a name, then optionally a 32-hex-character secret key (leave empty to auto-derive one from the name, "hashtag channel" style — see note below), then which channel **slot** to use (shows the currently free ones; leave empty to auto-pick the first free one) |
 | `P` | Add a public channel — asks for a name (prefilled `Public`, editable), then the slot. Typing `Public` gets you MeshCore's one canonical, world-shared Public channel (fixed well-known key); any other name creates a new, separate public **topic** channel instead (key auto-derived from that name, like `#test`) — see note below |
+| `R` | Resend the latest message marked with `⚠` in this chat. A direct message without confirmation may have arrived anyway, then the recipient gets it twice |
 | `T` | Send a trace packet and report which/how many repeaters answered (see delivery confirmation note below) |
 | `K` | Show the selected channel's secret key (e.g. to share it with someone) |
-| `D` | Delete the selected channel (with confirmation) |
+| `D` | Delete the selected channel, or the saved messages of the selected conversation (with confirmation) |
 | `c` | Toggle the contacts view |
 | `g` | Toggle the device status / settings view (firmware, WiFi, battery, radio) |
 | `:` | Open the command line of the node |
@@ -164,7 +168,7 @@ In the **contacts view**, pressing `Enter` on a selected contact jumps straight 
 
 In the **settings view**: `n` renames the device, `t` sets TX power, `a` sends a zero-hop advert, `A` (shift) sends a flood advert, `s` sets the device's default flood scope (see `MESHCORE_FLOOD_SCOPE` below — needed for repeaters to actually forward your traffic), `r` reboots it (with an explicit y/N confirmation, since that one's destructive).
 
-> **Note on delivery confirmation:** Direct messages (DMs) get a real per-message delivery confirmation — meshchat waits in the background for the recipient's ACK and shows a line like `✓ Delivered to Alice (via 2 repeater(s), 840ms)` once it arrives, or a timeout warning if it doesn't. **Channel/group messages have no equivalent** — they're plain flood broadcasts with nobody specific to ACK them back, same as in the official app. The closest thing MeshCore offers there is a network trace: press `T` to send a trace packet and see which repeaters currently answer for you (with signal quality per hop) — it's a general "who's currently relaying for me" check, not a per-chat-message receipt, but it's the same underlying mechanism the official app's "Repeater Trace" / route diagnostics use.
+> **Note on delivery confirmation:** Direct messages (DMs) get a real per-message delivery confirmation — meshchat waits in the background for the recipient's ACK and marks the message with e.g. `✓ 2 repeater(s), 840ms` once it arrives, or `⚠ no confirmation` if it doesn't. **Channel/group messages have no equivalent** — they're plain flood broadcasts with nobody specific to ACK them back, same as in the official app; they are only marked (`⚠`) if the node could not send them. The closest thing MeshCore offers there is a network trace: press `T` to send a trace packet and see which repeaters currently answer for you (with signal quality per hop) — it's a general "who's currently relaying for me" check, not a per-chat-message receipt, but it's the same underlying mechanism the official app's "Repeater Trace" / route diagnostics use.
 
 ### Insert mode
 
@@ -192,8 +196,9 @@ Typing is kept in a separate mode so single letters never collide with hotkeys:
 Channel and direct messages are stored in `~/.local/share/meshchat/history.db` and removed after 90 days (`MESHCORE_HISTORY_DAYS`).
 
 - The file is **not encrypted**. Only your user account can read it, but so can anyone with access to that account, the disk or a backup.
-- Deleting a channel (`D`) also deletes its saved history.
-- Turning the history off does not remove what is already stored. To erase everything, quit meshchat and delete the file.
+- Deleting a channel (`D`) also deletes its saved history. In a conversation, `D` deletes only the messages, the contact stays.
+- Earlier versions kept all direct messages in one common chat. They are moved to their conversations at the first start; the previous state is kept as `history.db.before-dm-split` and removed after `MESHCORE_HISTORY_DAYS`. Messages you delete in meshchat stay in that copy, so delete the file yourself if you do not want to keep it.
+- Turning the history off does not remove what is already stored. To erase everything, quit meshchat and delete the file, as well as `history.db.before-dm-split` if it exists.
 - Messages the node buffered while meshchat was closed show the time they were sent, as long as the sender's clock is plausible.
 
 ## How it works
@@ -206,6 +211,7 @@ Channel and direct messages are stored in `~/.local/share/meshchat/history.db` a
 | `config.py` | Settings from `.env` |
 | `engine.py` | Connection to the node, all actions on it |
 | `ui.py` | Screen and keys |
+| `chatview.py` | Message list: layout, scrolling, paging through the history |
 | `logic.py` | Rules shared by both: message limits, contact selection, risky commands |
 | `history.py` | Saved messages (SQLite) |
 | `textutil.py` | Text width, wrapping, input line |

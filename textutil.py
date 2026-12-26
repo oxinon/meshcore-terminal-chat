@@ -3,6 +3,28 @@ import curses
 import unicodedata
 
 
+# Invisible format characters that belong to normal text: zero-width
+# (non-)joiner and the tag characters of flag emoji.
+_KEPT_FORMAT_CHARS = {0x200C, 0x200D, *range(0xE0020, 0xE0080)}
+
+
+def clean_text(text):
+    """Text from the mesh as a single line that is safe to display. Line
+    breaks and other control characters would destroy the layout, a NUL even
+    makes curses raise an error, and escape sequences could control the
+    terminal. Emoji sequences stay intact."""
+    out = []
+    for ch in text.replace("\r\n", "\n"):
+        category = unicodedata.category(ch)
+        if category in ("Cc", "Zl", "Zp"):
+            out.append(" ")
+        elif category == "Cs" or (category == "Cf" and ord(ch) not in _KEPT_FORMAT_CHARS):
+            continue   # e.g. characters that reverse the text direction
+        else:
+            out.append(ch)
+    return "".join(out).strip()
+
+
 def edit_line(text, pos, key):
     """Applies one key press to the input line. Returns (text, pos), or
     None if the key has no meaning there."""
