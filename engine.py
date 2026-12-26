@@ -18,7 +18,7 @@ except ImportError:
 from config import connection_label
 from history import History, channel_id
 from logic import CLI_HELP, CLI_MIN_FIRMWARE, DM_KEY, cli_masked
-from textutil import channel_display_name
+from textutil import channel_display_name, clean_text
 
 CONNECT_TIMEOUT_TCP = 10     # seconds; an unreachable IP would otherwise block for minutes
 CONNECT_TIMEOUT_SERIAL = 40  # the library tries several DTR settings in turn
@@ -173,6 +173,8 @@ class MeshEngine:
     def _load_history(self, key, chat_id):
         """Call with self.lock held (or before the thread is started)."""
         messages, unread, mention = self.history.load(chat_id, MESSAGES_PER_CHAT)
+        for m in messages:   # may have been saved by a version that did not clean them
+            m["sender"], m["text"] = clean_text(m["sender"] or "") or None, clean_text(m["text"])
         self.messages[key] = deque(messages, maxlen=MESSAGES_PER_CHAT)
         self._forget_unread(key)
         if unread:
@@ -195,7 +197,8 @@ class MeshEngine:
     def _append_message(self, key, kind, sender, text, meta=None, ts=None, save=None):
         """save: by default chat messages are kept in the history, system
         notes are not."""
-        msg = {"ts": ts or time.time(), "kind": kind, "sender": sender, "text": text, "meta": meta or {}}
+        msg = {"ts": ts or time.time(), "kind": kind, "sender": clean_text(sender or "") or None,
+               "text": clean_text(text), "meta": meta or {}}
         with self.lock:
             self.messages[key].append(msg)
             if kind == "in":
@@ -554,7 +557,7 @@ class MeshEngine:
             if name.lstrip("#").strip().lower() not in self.cfg["exclude_channels"]
         }
         with self.lock:
-            self.channels = filtered
+            self.channels = {idx: clean_text(name) for idx, name in filtered.items()}
             for idx in set(self.chat_ids) - set(filtered):   # channel is gone
                 del self.chat_ids[idx]
                 self.messages.pop(idx, None)
@@ -572,7 +575,8 @@ class MeshEngine:
         if result.type == EventType.ERROR:
             return
         with self.lock:
-            self.contacts = list((self.meshcore.contacts or {}).values())
+            self.contacts = [{**c, "adv_name": clean_text(c.get("adv_name") or "")}
+                             for c in (self.meshcore.contacts or {}).values()]
             self.device_status["contacts_count"] = len(self.contacts)
 
     async def _push_status(self):
@@ -597,7 +601,7 @@ class MeshEngine:
             pass
         with self.lock:
             self.device_status = {
-                "name": info.get("name"),
+                "name": clean_text(info.get("name") or "") or None,
                 "battery": battery,
                 "radio": {
                     "freq": info.get("radio_freq"), "bw": info.get("radio_bw"),

@@ -275,6 +275,23 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(b"bad clock" in data, "deleted messages are still in the file")
         self.assertIn(b"geheim", data)
 
+    def test_control_characters_from_the_mesh(self):
+        self.node.contacts = [("Bo\x1b[31mb\n", 1, time.time())]
+        self.node.channels[0] = b"Pub\nlic"
+        self.node.queue = [b"\x08" + bytes([0, 2, 0]) + bytes(4) + b"Alice: a\0b\nc"]
+        raw = {"ts": time.time(), "kind": "in", "sender": "E\0ve", "text": "old\0one", "meta": {}}
+        old = history.History(self.db, 90)     # saved before messages were cleaned
+        old.add("DM", raw, True)
+        old.add(history.channel_id("Pub\nlic", "00" * 16), {**raw, "sender": None}, True)
+        old.close()
+        e = self.engine()
+        self.assertEqual([(m["sender"], m["text"]) for m in e.messages["DM"]], [("E ve", "old one")])
+        self.connected(e)
+        self.assertTrue(wait_until(lambda: len(e.messages[0]) == 2, 2), e.messages)
+        self.assertEqual([m["text"] for m in e.messages[0]], ["old one", "Alice: a b c"])
+        self.assertEqual(e.channels[0], "Pub lic")
+        self.assertEqual(e.contacts[0]["adv_name"], "Bo [31mb")
+
     def test_history_without_dms_and_off(self):
         self.node.contacts = [("Bob", 1, time.time())]
         os.environ["MESHCORE_HISTORY_DMS"] = "0"
@@ -314,6 +331,12 @@ class HelperTest(unittest.TestCase):
             self.assertEqual((h.load("a", 9)[0], h.load("b", 9)), ([], ([msg], 0, False)))
             h.close()
         self.assertNotEqual(history.channel_id("a", "00"), history.channel_id("a", "01"))
+
+    def test_clean_text(self):
+        self.assertEqual(textutil.clean_text("a\r\nb\tc\0d\x1b[2J\u2028e\n"), "a b c d [2J e")
+        self.assertEqual(textutil.clean_text("abc\u202edef"), "abcdef")
+        for text in ("Grüße 👍🏽 ❤️", "👨\u200d👩\u200d👧", "日本語", "🏴\U000e0067\U000e0062\U000e007f"):
+            self.assertEqual(textutil.clean_text(text), text)
 
     def test_edit_line(self):
         import curses
