@@ -433,10 +433,14 @@ class MeshEngine:
 
     def _is_mention(self, text):
         """MeshCore's protocol has no structured '@mention' concept - a
-        channel message is just text (often "sender: message"), so this is
-        a plain, client-side whole-word, case-insensitive name search, with
+        channel message is just text ("sender: message"), so this is a
+        plain, client-side whole-word, case-insensitive name search, with
         or without a leading '@'. Good enough to stop scrolling past your
-        own name in a busy channel."""
+        own name in a busy channel. The sender's name does not count,
+        otherwise every message from "Joe Base" would mention "Joe"."""
+        _, separator, body = (text or "").partition(": ")
+        if separator:
+            text = body
         if not text:
             return False
         for name in self._mention_names():

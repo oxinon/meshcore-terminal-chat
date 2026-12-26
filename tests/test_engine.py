@@ -320,6 +320,15 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(seen(), {"Eve": now})
         self.assertEqual(e.device_status["contacts_count"], 1)
 
+    def test_mention_ignores_sender_name(self):
+        os.environ["MESHCORE_MENTION_NAMES"] = "Joe"
+        e = engine.MeshEngine(config.load_config())    # not started
+        self.addCleanup(e.history.close)
+        for text in ("Joe Base: good morning", "Joe: hi", "Joe Base: ", "Eve: Joel is here"):
+            self.assertFalse(e._is_mention(text), text)
+        for text in ("Eve: hi joe", "Joe Base: @Joe test", "Eve: note: Joe!", "no sender, Joe"):
+            self.assertTrue(e._is_mention(text), text)
+
     def test_control_characters_from_the_mesh(self):
         self.node.contacts = [("Bo\x1b[31mb\n", 1, time.time())]
         self.node.channels[0] = b"Pub\nlic"
