@@ -30,7 +30,8 @@ class FakeNode:
         self.sent = []
         self.version = 14          # protocol version, 14 = firmware 1.18
         self.channels = {0: b"Public", 30: b"far"}
-        self.contacts = []         # (name, type, last_advert)
+        self.contacts = []         # (name, type, last_advert), None = removed
+        self.contact_requests = []   # "changed since" of each request
         self.queue = [b"\x08" + bytes([0, 2, 0]) + bytes(4) + b"Alice: m%d" % i for i in range(3)]
         self.writer = None
         self.loop = asyncio.new_event_loop()
@@ -82,10 +83,18 @@ class FakeNode:
             self.channels[d[1]] = d[2:34].rstrip(b"\0")
             return [bytes([0])]
         if c == 4:
+            since = int.from_bytes(d[1:5], "little")
+            self.contact_requests.append(since)
+            listed = [(i, c) for i, c in enumerate(self.contacts) if c and int(c[2]) > since]
+            newest = max([int(c[2]) for _, c in listed], default=0)
             frames = [bytes([3]) + self.pubkey(i) + bytes([kind, 0, 255]) + bytes(64)
-                      + name.encode().ljust(32, b"\0") + int(seen).to_bytes(4, "little") + bytes(12)
-                      for i, (name, kind, seen) in enumerate(self.contacts)]
-            return [bytes([2]) + len(frames).to_bytes(4, "little")] + frames + [bytes([4]) + bytes(4)]
+                      + name.encode().ljust(32, b"\0") + int(seen).to_bytes(4, "little") + bytes(8)
+                      + int(seen).to_bytes(4, "little")
+                      for i, (name, kind, seen) in listed]
+            return [bytes([2]) + len(frames).to_bytes(4, "little")] + frames + [bytes([4]) + newest.to_bytes(4, "little")]
+        if c == 15:
+            self.contacts[d[1] - 0xA0] = None
+            return [bytes([0])]
         if c == 2:
             self.sent.append((d[7:13], d[13:]))
             ack = bytes([0x82]) + b"ACK!" + bytes(4)      # takes a moment over the air
@@ -113,6 +122,11 @@ class FakeNode:
                     writer.write(b">" + len(frame).to_bytes(2, "little") + frame)
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
+
+    def push(self, code, i):
+        """Unasked notification about contact i, e.g. 0x80 = advert received."""
+        frame = bytes([code]) + self.pubkey(i)
+        self.loop.call_soon_threadsafe(self.writer.write, b">" + len(frame).to_bytes(2, "little") + frame)
 
     def kick(self):
         self.loop.call_soon_threadsafe(self.writer.close)
@@ -275,6 +289,37 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(b"bad clock" in data, "deleted messages are still in the file")
         self.assertIn(b"geheim", data)
 
+    def test_contacts_follow_adverts(self):
+        self.addCleanup(setattr, engine, "CONTACTS_REFRESH_SEC", engine.CONTACTS_REFRESH_SEC)
+        engine.CONTACTS_REFRESH_SEC = 0.5
+        now = int(time.time())
+        seen = lambda: {c["adv_name"]: c["last_advert"] for c in e.contacts}
+        self.node.contacts = [("Bob", 1, now - 5000), ("Eve", 1, now - 4000), ("Old", 1, now - 9000)]
+        e = self.engine()
+        self.connected(e)
+        self.node.contacts[0] = ("Bob", 1, now - 10)
+        self.node.contacts.append(("New", 1, now - 10))
+        for _ in range(20):
+            self.node.push(0x80, 0)
+        self.assertTrue(wait_until(lambda: seen() == {"Bob": now - 10, "Eve": now - 4000, "Old": now - 9000,
+                                                      "New": now - 10}, 3), seen())
+        time.sleep(1.2)
+        self.assertLessEqual(len(self.node.contact_requests), 3)   # a burst is no flood of requests
+        self.assertEqual(self.node.contact_requests[:2], [0, now - 4001])   # then only changes
+
+        # Removed contacts must not come back with the next update
+        bob = next(c for c in e.contacts if c["adv_name"] == "Bob")
+        self.assertTrue(e.submit(e.action_delete_contact(bob)).result(5)[0])
+        self.node.contacts[2] = None
+        self.node.push(0x8F, 2)        # dropped by the node itself
+        self.node.contacts[1] = ("Eve", 1, now)
+        self.node.push(0x80, 1)
+        self.assertTrue(wait_until(lambda: seen() == {"Eve": now, "New": now - 10}, 3), seen())
+        self.node.contacts[3] = None   # removed by another app, without any notification
+        e.submit(e.action_refresh_contacts()).result(5)
+        self.assertEqual(seen(), {"Eve": now})
+        self.assertEqual(e.device_status["contacts_count"], 1)
+
     def test_control_characters_from_the_mesh(self):
         self.node.contacts = [("Bo\x1b[31mb\n", 1, time.time())]
         self.node.channels[0] = b"Pub\nlic"
@@ -364,6 +409,13 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(names(""), ["Hanna", "Anna", "Bob"])
         self.assertEqual(names("an"), ["Anna", "Hanna"])
         self.assertEqual(names("", [{"meta": {"peer": "Bob"}}]), ["Bob", "Hanna", "Anna"])
+
+    def test_follow_selection(self):
+        a, b, c = ({"public_key": k} for k in "abc")
+        self.assertEqual(logic.follow_selection([b, a, c], "a", 0), 1)
+        self.assertEqual(logic.follow_selection([b, c], "a", 5), 1)    # gone: nearest row
+        self.assertEqual(logic.follow_selection([a, b], None, 1), 1)
+        self.assertEqual(logic.follow_selection([], "a", 3), 0)
 
     def test_route_label(self):
         self.assertEqual([logic.route_label(h) for h in (-1, 255, None, 0, 2)],

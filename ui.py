@@ -9,6 +9,7 @@ from logic import (
     cli_warning,
     contacts_for_view,
     dm_candidates,
+    follow_selection,
     max_text_bytes,
     route_label,
 )
@@ -139,6 +140,7 @@ def run_tui(stdscr, engine):
     channels_scroll = 0
     contacts_scroll = 0
     contacts_selected = 0
+    contacts_key = None    # public key of the selected contact, None = go by the row
     contacts_show_all = False
     view = "chat"          # chat | contacts | settings | cli (always in insert mode)
     mode = "normal"        # normal | insert
@@ -148,6 +150,7 @@ def run_tui(stdscr, engine):
     cli_recall = 0         # how many commands back with the Up key, 0 = new one
     cli_scroll = 0
     picker_selected = 0    # selected row in the DM recipient list
+    picker_key = None      # same as contacts_key
     status_msg = "Ready."
     last_result_seen_ts = 0.0
     mentions_beeped = 0    # engine.mention_count we've already alerted for
@@ -293,7 +296,8 @@ def run_tui(stdscr, engine):
             scope_txt = "all" if contacts_show_all else f"active in the last {engine.cfg['contacts_active_hours']} h"
             draw_box(stdscr, content_top, 1, content_h, box_w,
                      title=f"Mesh Contacts - {scope_txt}: {len(contacts)} of {len(snap['contacts'])}")
-            contacts_selected = max(0, min(contacts_selected, max(0, len(contacts) - 1)))
+            contacts_selected = follow_selection(contacts, contacts_key, contacts_selected)
+            contacts_key = contacts[contacts_selected].get("public_key") if contacts else None
             visible = content_h - 2
             if contacts_selected < contacts_scroll:
                 contacts_scroll = contacts_selected
@@ -385,7 +389,8 @@ def run_tui(stdscr, engine):
         candidates = []
         if mode == "insert" and insert_target[0] == "dm_target":
             candidates = dm_candidates(snap["contacts"], snap["messages"].get(DM_KEY, []), input_buffer)
-            picker_selected = max(0, min(picker_selected, len(candidates) - 1))
+            picker_selected = follow_selection(candidates, picker_key, picker_selected)
+            picker_key = candidates[picker_selected].get("public_key") if candidates else None
             rows = content_h - 2
             first = max(0, picker_selected - rows + 1)
             for i in range(content_h):
@@ -567,18 +572,19 @@ def run_tui(stdscr, engine):
                 cli_scroll = max(0, cli_scroll + (5 if key == curses.KEY_PPAGE else -5))
             elif candidates and is_int and key in (curses.KEY_UP, curses.KEY_DOWN):
                 picker_selected += 1 if key == curses.KEY_DOWN else -1
+                picker_key = None
             elif not (is_int and key == -1):
                 pos = len(input_buffer) if input_pos is None else min(input_pos, len(input_buffer))
                 edited = edit_line(input_buffer, pos, key)
                 if edited:
                     if edited[0] != input_buffer:
-                        picker_selected = 0
+                        picker_selected, picker_key = 0, None
                     input_buffer, input_pos = edited
             continue
 
         # ── Normal mode: hotkeys ──
         input_pos = None
-        picker_selected = 0
+        picker_selected, picker_key = 0, None
         if is_int and key in (curses.KEY_UP,) and view == "chat":
             selected_idx = (selected_idx - 1) % len(combined_keys)
             scroll_offset = 0
@@ -586,9 +592,9 @@ def run_tui(stdscr, engine):
             selected_idx = (selected_idx + 1) % len(combined_keys)
             scroll_offset = 0
         elif is_int and key in (curses.KEY_UP,) and view == "contacts":
-            contacts_selected = max(0, contacts_selected - 1)
+            contacts_selected, contacts_key = max(0, contacts_selected - 1), None
         elif is_int and key in (curses.KEY_DOWN,) and view == "contacts":
-            contacts_selected += 1
+            contacts_selected, contacts_key = contacts_selected + 1, None
         elif is_int and key == curses.KEY_PPAGE and view == "chat":
             scroll_offset += 5
         elif is_int and key == curses.KEY_NPAGE and view == "chat":
@@ -643,7 +649,7 @@ def run_tui(stdscr, engine):
                 status_msg = "No contact selected."
         elif not is_int and key == "a" and view == "contacts":
             contacts_show_all = not contacts_show_all
-            contacts_selected = 0
+            contacts_selected, contacts_key = 0, None
         elif not is_int and key == "c":
             view = "chat" if view == "contacts" else "contacts"
         elif not is_int and key == ":":

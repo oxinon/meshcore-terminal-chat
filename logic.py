@@ -55,6 +55,16 @@ def dm_candidates(contacts, dm_messages, query):
     return result
 
 
+def follow_selection(contacts, public_key, index):
+    """Row of the selected contact. The lists reorder themselves whenever an
+    advert comes in, so the selection sticks to the contact, not to the row.
+    `index` is used if there is no such contact (any more)."""
+    for i, c in enumerate(contacts):
+        if public_key and c.get("public_key") == public_key:
+            return i
+    return max(0, min(index, len(contacts) - 1))
+
+
 def cli_warning(command):
     """Why a command needs confirmation, or None if it is harmless."""
     c = " ".join(command.lower().split())

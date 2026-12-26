@@ -11,7 +11,7 @@ It talks to the node directly over the network (TCP) or USB-serial using the [`m
 - **Automatic channel discovery** — on start, meshchat asks the node for every configured mesh channel and adds it to the UI automatically. No manual mapping needed, and a periodic rescan picks up channels added later without a restart.
 - **Channel chat** — read and send messages on any discovered channel.
 - **Direct messages** — pick the recipient from a searchable list (recent conversations first).
-- **Contact list** — see recently active contacts with last-seen time and hop count, jump straight into a DM with one keypress, or remove a contact you no longer need (with confirmation).
+- **Contact list** — see recently active contacts with last-seen time and hop count, updated automatically as adverts come in, jump straight into a DM with one keypress, or remove a contact you no longer need (with confirmation).
 - **Signal quality badges** — incoming messages show hop count (or "direct") whenever the firmware reports it, plus SNR/RSSI when available.
 - **Send an advert** — announce your node to the mesh on demand, either zero-hop (direct neighbors only) or flood (network-wide), right from the settings view.
 - **Create and delete channels** — add a new mesh channel on the fly (meshchat finds a free slot on the node automatically), optionally with your own 16-byte secret key (entered as 32 hex characters) instead of the auto-derived one, or remove a channel (with an explicit confirmation prompt, since it's not reversible without re-adding it). You can also reveal an existing channel's key at any time, e.g. to share it with someone else.

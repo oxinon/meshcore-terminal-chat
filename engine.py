@@ -26,6 +26,7 @@ HEARTBEAT_SEC = 15           # TCP only: a dead WiFi link produces no event by i
 HEARTBEAT_TIMEOUT = 5
 SHORT_SESSION_SEC = 30       # kicked out faster than this = suspicious
 DISPLACED_PAUSE_SEC = 60
+CONTACTS_REFRESH_SEC = 5     # adverts often come in bursts, fetch contacts at most this often
 MESSAGES_PER_CHAT = 300      # kept in memory / loaded from the history
 
 # MeshCore's single, world-shared "Public" channel uses this fixed 16-byte
@@ -69,6 +70,9 @@ class MeshEngine:
         self.channel_order = []
         self.messages = defaultdict(lambda: deque(maxlen=MESSAGES_PER_CHAT))  # key -> [ {ts,kind,sender,text,meta} ]
         self.contacts = []
+        self._contacts_lastmod = 0     # newest change we know of, by the node's clock
+        self._contacts_lock = None
+        self._contacts_changed = None
         self.device_status = {}
         self.device_info = {}          # firmware, model, WiFi - read once per connection
         self.cli_log = deque(maxlen=200)   # (kind, text), kind: cmd | reply | error; never saved
@@ -115,6 +119,8 @@ class MeshEngine:
         self._stop_evt = asyncio.Event()
         self._retry_evt = asyncio.Event()
         self._cli_lock = asyncio.Lock()
+        self._contacts_lock = asyncio.Lock()
+        self._contacts_changed = asyncio.Event()
 
         supervisor = asyncio.create_task(self._supervise())
         stopper = asyncio.create_task(self._stop_evt.wait())
@@ -323,7 +329,9 @@ class MeshEngine:
         if not mc.is_connected:
             lost.set_result("disconnected")
         self.meshcore = mc
+        self._contacts_changed.clear()
         session = asyncio.create_task(self._session())
+        follower = asyncio.create_task(self._follow_contacts())
         try:
             await asyncio.wait({session, lost}, return_when=asyncio.FIRST_COMPLETED)
             if lost.done():
@@ -336,7 +344,8 @@ class MeshEngine:
         finally:
             self.meshcore = None
             session.cancel()
-            await asyncio.wait({session}, timeout=1)
+            follower.cancel()
+            await asyncio.wait({session, follower}, timeout=1)
             await self._close_connection(mc)
 
     async def _session(self):
@@ -388,11 +397,17 @@ class MeshEngine:
                     await self._setup_channels()
                 except Exception as e:
                     self._append_message(DM_KEY, "sys", None, f"⚠ Channel scan failed: {e}")
+                try:   # complete list, in case a change was missed
+                    await self._refresh_contacts()
+                except Exception as e:
+                    logging.warning("Loading contacts failed: %s", e)
 
     def _subscribe_events(self):
         self.meshcore.subscribe(EventType.CHANNEL_MSG_RECV, self._on_channel_msg)
         self.meshcore.subscribe(EventType.CONTACT_MSG_RECV, self._on_contact_msg)
-        self.meshcore.subscribe(EventType.NEW_CONTACT, self._on_new_contact)
+        for event_type in (EventType.NEW_CONTACT, EventType.ADVERTISEMENT, EventType.PATH_UPDATE):
+            self.meshcore.subscribe(event_type, self._on_contact_change)
+        self.meshcore.subscribe(EventType.CONTACT_DELETED, self._on_contact_deleted)
 
     @staticmethod
     def _extract_signal(payload):
@@ -454,11 +469,12 @@ class MeshEngine:
             meta["peer"] = contact.get("public_key")
         self._append_message(DM_KEY, "in", name, text, meta, ts=self._message_time(payload))
 
-    async def _on_new_contact(self, event):
-        try:
-            await self._refresh_contacts()
-        except Exception:
-            pass
+    async def _on_contact_change(self, event):
+        self._contacts_changed.set()
+
+    async def _on_contact_deleted(self, event):
+        """The node dropped a contact by itself to make room for a new one."""
+        self._forget_contact((event.payload or {}).get("pubkey"))
 
     # ── Channels / contacts / status ─────────────────────────────────
     async def _apply_region_if_configured(self):
@@ -570,13 +586,48 @@ class MeshEngine:
             self.channel_order = sorted(filtered.keys())
             self.channel_secrets = {idx: secrets[idx] for idx in filtered if idx in secrets}
 
-    async def _refresh_contacts(self):
-        result = await self._commands.get_contacts()
-        if result.type == EventType.ERROR:
-            return
+    async def _refresh_contacts(self, only_changes=False):
+        """Returns False if the node did not deliver the contacts."""
+        async with self._contacts_lock:   # the node handles one listing at a time
+            # One second of overlap: another contact may have changed within
+            # the same second, right after the last fetch.
+            since = max(0, self._contacts_lastmod - 1) if only_changes else 0
+            mc = self.meshcore
+            result = await self._commands.get_contacts(lastmod=since)
+            if result.type == EventType.ERROR:
+                return False
+            lastmod = result.attributes.get("lastmod") or 0
+            if since:
+                self._contacts_lastmod = max(self._contacts_lastmod, lastmod)   # 0 = no changes
+            else:
+                self._contacts_lastmod = lastmod
+                for key in set(mc.contacts) - set(result.payload):   # the library never removes any
+                    del mc.contacts[key]
+            with self.lock:
+                self.contacts = [{**c, "adv_name": clean_text(c.get("adv_name") or "")}
+                                 for c in mc.contacts.values()]
+                self.device_status["contacts_count"] = len(self.contacts)
+            return True
+
+    async def _follow_contacts(self):
+        """Keeps the contacts up to date while adverts come in."""
+        while True:
+            await self._contacts_changed.wait()
+            self._contacts_changed.clear()
+            try:
+                ok = await self._refresh_contacts(only_changes=True)
+            except Exception as e:
+                logging.warning("Updating contacts failed: %s", e)
+                ok = False
+            if not ok:
+                self._contacts_changed.set()   # try again after the pause
+            await asyncio.sleep(CONTACTS_REFRESH_SEC)
+
+    def _forget_contact(self, public_key):
+        if self.meshcore:
+            self.meshcore.contacts.pop(public_key, None)
         with self.lock:
-            self.contacts = [{**c, "adv_name": clean_text(c.get("adv_name") or "")}
-                             for c in (self.meshcore.contacts or {}).values()]
+            self.contacts = [c for c in self.contacts if c.get("public_key") != public_key]
             self.device_status["contacts_count"] = len(self.contacts)
 
     async def _push_status(self):
@@ -953,7 +1004,8 @@ class MeshEngine:
 
     async def action_refresh_contacts(self):
         try:
-            await self._refresh_contacts()
+            if not await self._refresh_contacts():
+                raise RuntimeError("the node did not answer")
             self._set_last_result(True, f"{len(self.contacts)} contacts loaded.")
         except Exception as e:
             self._set_last_result(False, f"Loading contacts failed: {e}")
@@ -964,8 +1016,7 @@ class MeshEngine:
             result = await self._commands.remove_contact(contact)
             if result.type == EventType.ERROR:
                 raise RuntimeError(str(result.payload))
-            with self.lock:
-                self.contacts = [c for c in self.contacts if c.get("public_key") != contact.get("public_key")]
+            self._forget_contact(contact.get("public_key"))
             msg = f"Contact \u201e{name}\u201c deleted."
             self._set_last_result(True, msg)
             return True, msg
