@@ -36,6 +36,7 @@ class FakeNode:
         self.channels = {0: b"Public", 30: b"far"}
         self.contacts = []         # (name, type, last_advert), None = removed
         self.contact_requests = []   # "changed since" of each request
+        self.no_ack = False        # recipients do not confirm direct messages
         self.queue = [b"\x08" + bytes([0, 2, 0]) + bytes(4) + b"Alice: m%d" % i for i in range(3)]
         self.writer = None
         self.loop = asyncio.new_event_loop()
@@ -102,7 +103,8 @@ class FakeNode:
         if c == 2:
             self.sent.append((d[7:13], d[13:]))
             ack = bytes([0x82]) + b"ACK!" + bytes(4)      # takes a moment over the air
-            self.loop.call_later(0.2, lambda: self.writer.write(b">" + len(ack).to_bytes(2, "little") + ack))
+            if not self.no_ack:
+                self.loop.call_later(0.2, lambda: self.writer.write(b">" + len(ack).to_bytes(2, "little") + ack))
             return [bytes([6, 1]) + b"ACK!" + (500).to_bytes(4, "little")]
         if c == 10:
             return [self.queue.pop(0) if self.queue else bytes([10])]
@@ -191,7 +193,8 @@ class EngineTest(unittest.TestCase):
         self.node.mute.add("all")
         self.assertTrue(wait_until(lambda: not e.node_connected, 6))
         e.submit(e.action_send_channel(0, "weg")).result(5)
-        self.assertIn("NOT sent", e.messages[0][-1]["text"])
+        self.assertEqual((e.messages[0][-1]["text"], e.messages[0][-1]["meta"]["status"]), ("weg", "failed"))
+        self.assertIn("not sent", e.messages[0][-1]["meta"]["note"])
         self.node.mute.clear()
         self.connected(e, 15)
 
@@ -276,12 +279,13 @@ class EngineTest(unittest.TestCase):
         e.submit(e.action_send_dm(e.contacts[0], "geheim")).result(5)
         self.assertEqual(self.node.sent[-1], (self.node.pubkey(0)[:6], b"geheim"))
         bob = logic.dm_key(self.node.pubkey(0).hex())
-        self.assertTrue(wait_until(lambda: "Delivered" in e.messages[bob][-1]["text"], 3), e.messages[bob])
+        self.assertTrue(wait_until(lambda: e.messages[bob][-1]["meta"]["status"] == "delivered", 3), e.messages[bob])
         e.stop()
         self.assertEqual(stat.S_IMODE(os.stat(self.db).st_mode), 0o600)
 
         e = self.engine()
         self.assertEqual(e.messages[bob][0]["text"], "geheim")   # available before connecting
+        self.assertEqual(e.messages[bob][0]["meta"], {"to": "Bob", "status": "delivered", "note": "flood, 0ms"})
         self.assertEqual(e.snapshot()["dm_names"], {bob: "Bob"})
         self.connected(e)
         self.assertEqual([m["text"] for m in e.messages[0]], ["Alice: hi Test", "Eve: bad clock"])
@@ -358,6 +362,30 @@ class EngineTest(unittest.TestCase):
         e = self.engine(port=1)      # not connected: everything comes from the file
         self.assertEqual(texts(), {bob: ["from Bob", "to Bob"], carl: ["from ?"]})
         self.assertEqual(e.unread, {bob: 1, carl: 1})
+
+    def test_delivery_status(self):
+        self.node.contacts = [("Bob", 1, time.time())]
+        bob = logic.dm_key(self.node.pubkey(0).hex())
+        e = self.engine()
+        self.connected(e)
+        status = lambda key: [m["meta"].get("status") for m in e.messages[key] if m["kind"] == "out"]
+        contact = e.contacts[0]
+        self.node.no_ack = True
+        e.submit(e.action_send_dm(contact, "one")).result(5)
+        self.assertEqual(status(bob), ["pending"])
+        self.assertTrue(wait_until(lambda: status(bob) == ["unconfirmed"], 3), status(bob))
+        e.submit(e.action_send_channel(0, "fine")).result(5)
+        e.submit(e.action_send_dm(contact, "two")).result(5)
+        e.stop()                          # closed before a confirmation came
+        self.assertIsNone(e.meshcore)
+        asyncio.run(e.action_send_channel(0, "lost"))
+        asyncio.run(e.action_send_dm(contact, "three"))
+        self.assertEqual(status(0), [None, "failed"])
+        self.assertIn("not connected", e.messages[0][-1]["meta"]["note"])
+        self.assertEqual(status(bob), ["unconfirmed", "pending", "failed"])
+
+        e = self.engine(port=1)
+        self.assertEqual(status(bob), ["unconfirmed", "unconfirmed"])
 
     def test_mention_ignores_sender_name(self):
         os.environ["MESHCORE_MENTION_NAMES"] = "Joe"

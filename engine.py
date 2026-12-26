@@ -47,6 +47,13 @@ def is_timeout(result):
             and "error_code" not in result.payload)
 
 
+def error_text(result):
+    if is_timeout(result):
+        return "no answer from the node"
+    payload = result.payload if isinstance(result.payload, dict) else {}
+    return str(payload.get("code_string") or result.payload)
+
+
 # MeshEngine — runs in a background thread with its own asyncio loop.
 # The curses UI only reads snapshots and sends actions over via
 # run_coroutine_threadsafe, so it never blocks.
@@ -189,6 +196,8 @@ class MeshEngine:
             name = m["sender"] if m["kind"] == "in" else m["meta"].get("to")
             if is_dm(key) and name:
                 self.dm_names[key] = name
+            if m["meta"].get("status") == "pending":   # meshchat was closed before the answer came
+                m["meta"].update(status="unconfirmed", note="no confirmation")
         self._forget_unread(key)
         if unread:
             self.unread[key] = unread
@@ -207,9 +216,9 @@ class MeshEngine:
                 if chat_id:
                     self.history.mark_read(chat_id)
 
-    def _append_message(self, key, kind, sender, text, meta=None, ts=None, save=None):
-        """save: by default chat messages are kept in the history, system
-        notes are not."""
+    def _append_message(self, key, kind, sender, text, meta=None, ts=None):
+        """Chat messages are kept in the history, system notes are not.
+        Returns the message and its id in the history."""
         msg = {"ts": ts or time.time(), "kind": kind, "sender": clean_text(sender or "") or None,
                "text": clean_text(text), "meta": meta or {}}
         with self.lock:
@@ -220,8 +229,18 @@ class MeshEngine:
                     self.unread_mentions.add(key)
                     self.mention_count += 1
             chat_id = self._chat_id(key)
-            if chat_id and (kind != "sys" if save is None else save):
-                self.history.add(chat_id, msg, kind == "in")
+            if chat_id and kind != "sys":
+                return msg, self.history.add(chat_id, msg, kind == "in")
+        return msg, None
+
+    def _set_delivery(self, sent, status, note=""):
+        """Status of an own message: pending, delivered, unconfirmed or
+        failed. `sent` is what _append_message returned."""
+        msg, message_id = sent
+        with self.lock:   # replaced, not changed: snapshots share the old one
+            msg["meta"] = {**msg["meta"], "status": status, "note": note}
+            if message_id is not None:
+                self.history.set_meta(message_id, msg["meta"])
 
     def _message_time(self, payload):
         """Live messages get the arrival time, because the clocks of other
@@ -747,73 +766,76 @@ class MeshEngine:
                 pass
 
     async def action_send_channel(self, idx, text):
-        if not self.meshcore:
-            self._append_message(idx, "sys", None, f"⚠ Not connected - NOT sent: {text}")
-            return
-        self._append_message(idx, "out", "Me", text)
         # Note: channel/group messages are plain flood broadcasts - there is
         # no per-recipient ACK for them (nobody in particular to ACK back),
-        # so unlike DMs below there's no delivery confirmation to show here.
-        # Use action_send_trace() / the 'T' hotkey if you want to see how
+        # so unlike DMs below there's no delivery confirmation to show here,
+        # only a failure. Use action_send_trace() / the 'T' hotkey to see how
         # many repeaters are currently relaying for you.
-        result = await self._commands.send_chan_msg(idx, text)
+        sent = self._append_message(idx, "out", "Me", text)
+        try:
+            result = await self._commands.send_chan_msg(idx, text)
+        except Exception as e:
+            self._set_delivery(sent, "failed", f"not sent: {e}")
+            return
         if result.type == EventType.ERROR:
-            self._append_message(idx, "sys", None, f"⚠ Send failed: {result.payload}", save=True)
+            self._set_delivery(sent, "failed", f"send failed: {error_text(result)}")
 
     async def action_send_dm(self, recipient, text):
         target_name = recipient.get("adv_name") or "?"
-        key = dm_key(recipient.get("public_key"))
+        public_key = recipient.get("public_key") or ""
+        key = dm_key(public_key)
         with self.lock:
             self.dm_names[key] = target_name
-        if not self.meshcore:
-            self._append_message(key, "sys", None, f"⚠ Not connected - NOT sent: {text}")
+        sent = self._append_message(key, "out", "Me", text, {"to": target_name, "status": "pending"})
+        try:
+            mc = self.meshcore
+            commands = self._commands
+            # Prefer the library's own entry, its route is kept up to date
+            contact = mc.get_contact_by_key_prefix(public_key) or recipient
+            result = await commands.send_msg(contact, text)
+        except Exception as e:
+            self._set_delivery(sent, "failed", f"not sent: {e}")
             return
-        self._append_message(key, "out", "Me", text, {"to": target_name})
-        # Prefer the library's own entry, its route is kept up to date
-        contact = self.meshcore.get_contact_by_key_prefix(recipient.get("public_key") or "") or recipient
-        result = await self._commands.send_msg(contact, text)
         if result.type == EventType.ERROR:
-            self._append_message(key, "sys", None, f"⚠ Send failed: {result.payload}", save=True)
+            self._set_delivery(sent, "failed", f"send failed: {error_text(result)}")
             return
         # Direct messages DO get an ACK from the recipient (unlike channel
-        # messages) - wait for it in the background and report how it got
-        # there, same idea as the double-checkmark + hop count the phone
-        # app shows. Runs as its own task so the UI/engine keep working
-        # while we wait (can take a few seconds, especially over flood).
-        asyncio.create_task(self._await_dm_ack(key, contact, result.payload or {}))
+        # messages) - wait for it in the background, same idea as the
+        # double-checkmark the phone app shows. Runs as its own task so the
+        # UI/engine keep working while we wait (can take a few seconds,
+        # especially over flood).
+        asyncio.create_task(self._await_dm_ack(mc, sent, contact, result.payload or {}))
 
-    async def _await_dm_ack(self, key, contact, sent_payload):
+    async def _await_dm_ack(self, mc, sent, contact, sent_payload):
         expected_ack = sent_payload.get("expected_ack")
-        if not expected_ack or not hasattr(self.meshcore, "wait_for_event"):
-            return
         suggested_timeout = sent_payload.get("suggested_timeout")
         timeout = (suggested_timeout / 1000 * 1.2) if suggested_timeout else 8.0
+        ack_event = None
         try:
-            ack_event = await self.meshcore.wait_for_event(
-                EventType.ACK, attribute_filters={"code": expected_ack.hex()}, timeout=timeout)
-        except Exception:
-            ack_event = None
+            if expected_ack:
+                ack_event = await mc.wait_for_event(
+                    EventType.ACK, attribute_filters={"code": expected_ack.hex()}, timeout=timeout)
+        except Exception as e:
+            logging.warning("Waiting for the delivery confirmation failed: %s", e)
         if ack_event is None:
-            self._append_message(key, "sys", None, f"⚠ No delivery confirmation (timeout).", save=True)
+            self._set_delivery(sent, "unconfirmed", "no confirmation")
             return
 
-        ack_payload = ack_event.payload or {}
-        trip_ms = ack_payload.get("trip_time")
+        trip_ms = (ack_event.payload or {}).get("trip_time")
         # out_path_len on the contact reflects the currently known route to
         # them (updated once a route is confirmed working) - 0 = direct
         # neighbor, -1/255 = still flood/unknown. It's the closest
         # equivalent meshcore_py exposes to "how many repeaters relayed
         # this" for a direct message; for an exact per-message hop list use
         # action_send_trace() instead.
-        hops = contact.get("out_path_len") if isinstance(contact, dict) else None
-        if hops in (0,):
-            route_txt = "direct, no repeaters"
+        hops = contact.get("out_path_len")
+        if hops == 0:
+            route = "direct"
         elif hops in (-1, 255, None):
-            route_txt = "via flood (repeater count unknown)"
+            route = "flood"
         else:
-            route_txt = f"via {hops} repeater(s)"
-        trip_txt = f", {trip_ms}ms" if trip_ms is not None else ""
-        self._append_message(key, "sys", None, f"✓ Delivered ({route_txt}{trip_txt}).", save=True)
+            route = f"{hops} repeater(s)"
+        self._set_delivery(sent, "delivered", route + (f", {trip_ms}ms" if trip_ms is not None else ""))
 
     async def action_send_trace(self):
         """Sends a MeshCore trace packet and reports which/how many

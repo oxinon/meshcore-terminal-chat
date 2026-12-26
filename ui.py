@@ -68,6 +68,9 @@ def draw_box(stdscr, y, x, h, w, title=None, border_pair=3):
         pass
 
 
+DELIVERY_MARKS = {"pending": "…", "delivered": "✓", "unconfirmed": "⚠", "failed": "⚠"}
+
+
 def format_message_line(m, key):
     ts_str = time.strftime("%H:%M", time.localtime(m["ts"]))
     kind = m["kind"]
@@ -97,6 +100,11 @@ def format_message_line(m, key):
             parts.append("direct" if hops in (-1, 255) else f"{hops}h")
         sig = "  📶" + "/".join(parts)
 
+    status = meta.get("status")
+    if status in DELIVERY_MARKS:
+        sig += f"  {DELIVERY_MARKS[status]} {meta.get('note') or ''}".rstrip()
+        if status in ("unconfirmed", "failed"):
+            kind = status
     return head + m["text"] + sig, ("mention" if is_mention else kind)
 
 
@@ -131,7 +139,8 @@ def chat_name(snap, key):
 
 
 def kind_pair(kind):
-    return {"out": 5, "sys": 6, "in": 8, "mention": 9, "date": 3}.get(kind, 8)
+    return {"out": 5, "sys": 6, "in": 8, "mention": 9, "date": 3,
+            "unconfirmed": 6, "failed": 7}.get(kind, 8)
 
 
 def run_tui(stdscr, engine):
@@ -277,7 +286,8 @@ def run_tui(stdscr, engine):
                 msgs = snap["messages"].get(key, [])
                 preview = ""
                 if msgs:
-                    preview = msgs[-1]["text"].replace("\n", " ")[:40]
+                    mark = DELIVERY_MARKS.get(msgs[-1]["meta"].get("status"), "")
+                    preview = truncate_to_width(msgs[-1]["text"], 40) + (f"  {mark}" if mark else "")
                 line = f" {pad_to_width(name, 24)}{preview}"
                 line = fit_to_width(line, box_w - 2)
                 try:

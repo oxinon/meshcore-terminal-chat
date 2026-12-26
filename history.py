@@ -93,8 +93,8 @@ class History:
         def action():
             if self._db is not None:
                 with self._db:
-                    self._db.execute(sql, args)
-        self._run(action)
+                    return self._db.execute(sql, args).lastrowid
+        return self._run(action)
 
     def prune(self):
         self._write("DELETE FROM messages WHERE saved_at < ?", (time.time() - self.days * 86400,))
@@ -105,11 +105,15 @@ class History:
             pass   # usually: there is none
 
     def add(self, chat, msg, unread):
-        self._write(
+        """Returns the id of the saved message, None if it was not saved."""
+        return self._write(
             "INSERT INTO messages (chat, saved_at, ts, kind, sender, text, meta, unread) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (chat, time.time(), msg["ts"], msg["kind"], msg["sender"], msg["text"],
              json.dumps(msg["meta"]), int(unread)))
+
+    def set_meta(self, message_id, meta):
+        self._write("UPDATE messages SET meta = ? WHERE id = ?", (json.dumps(meta), message_id))
 
     def mark_read(self, chat):
         self._write("UPDATE messages SET unread = 0 WHERE chat = ? AND unread = 1", (chat,))
