@@ -3,6 +3,8 @@
     .venv/bin/python -m unittest discover -s tests -v
 """
 import asyncio
+import contextlib
+import io
 import logging
 import os
 import stat
@@ -11,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config  # noqa: E402
@@ -385,6 +388,24 @@ class HelperTest(unittest.TestCase):
             self.assertEqual((h.load("a", 9)[0], h.load("b", 9)), ([], ([msg], 0, False)))
             h.close()
         self.assertNotEqual(history.channel_id("a", "00"), history.channel_id("a", "01"))
+
+    def test_wrong_settings_give_a_clear_message(self):
+        def load(**settings):
+            with mock.patch.dict(os.environ, {f"MESHCORE_{k}": v for k, v in settings.items()}, clear=True):
+                return config.load_config()
+        for name, value in (("RESCAN_MINUTES", "ten"), ("RESCAN_MINUTES", "0"), ("TCP_PORT", "70000"),
+                            ("STATUS_INTERVAL_SEC", "0"), ("HISTORY_DAYS", "-1"), ("CONTACTS_LIMIT", "2.5"),
+                            ("REGION_FREQ", "869,618"), ("REGION_BW", "nan"), ("REGION_SF", "x")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                load(**{name: value})
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertIn(f"Error: MESHCORE_{name} must be", err.getvalue())
+            self.assertIn(value, err.getvalue())
+        cfg = load(RESCAN_MINUTES=" ", BAUDRATE="", HISTORY_DAYS="0", REGION_FREQ=" 869.618 ")
+        self.assertEqual((cfg["rescan_minutes"], cfg["baudrate"], cfg["history_days"], cfg["tcp_port"]),
+                         (10, 115200, 0, 5000))
+        self.assertEqual((cfg["region"]["freq"], cfg["region"]["sf"]), (869.618, None))
 
     def test_clean_text(self):
         self.assertEqual(textutil.clean_text("a\r\nb\tc\0d\x1b[2J\u2028e\n"), "a b c d [2J e")

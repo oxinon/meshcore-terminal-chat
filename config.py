@@ -1,4 +1,5 @@
 """Settings from the environment / .env file."""
+import math
 import os
 import sys
 
@@ -18,24 +19,24 @@ def die(msg):
     sys.exit(1)
 
 
-def _parse_float_env(name):
-    val = os.environ.get(name)
-    if val is None or not val.strip():
-        return None
+def _number(name, default, minimum=None, maximum=None, kind=int):
+    """A number from the environment, `default` if it is unset or empty.
+    Stops with a clear message if the value makes no sense."""
+    text = os.environ.get(name, "").strip()
+    if not text:
+        return default
+    what = "a whole number" if kind is int else "a number (with a point, e.g. 869.618)"
     try:
-        return float(val)
+        value = kind(text)
+        if not math.isfinite(value):
+            raise ValueError
     except ValueError:
-        return None
-
-
-def _parse_int_env(name):
-    val = os.environ.get(name)
-    if val is None or not val.strip():
-        return None
-    try:
-        return int(val)
-    except ValueError:
-        return None
+        die(f"{name} must be {what}, not '{text}'.")
+    if minimum is not None and value < minimum:
+        die(f"{name} must be at least {minimum}, not {text}.")
+    if maximum is not None and value > maximum:
+        die(f"{name} must be at most {maximum}, not {text}.")
+    return value
 
 
 def load_config():
@@ -48,21 +49,21 @@ def load_config():
     return {
         "connection": connection,
         "tcp_host": tcp_host,
-        "tcp_port": int(os.environ.get("MESHCORE_TCP_PORT", "").strip() or DEFAULT_TCP_PORT),
+        "tcp_port": _number("MESHCORE_TCP_PORT", DEFAULT_TCP_PORT, 1, 65535),
         "serial_port": os.environ.get("MESHCORE_SERIAL_PORT", "/dev/ttyUSB0"),
-        "baudrate": int(os.environ.get("MESHCORE_BAUDRATE", "115200")),
-        "max_channel_scan": int(os.environ.get("MESHCORE_MAX_CHANNEL_SCAN", "0")),  # 0 = all slots
-        "rescan_minutes": int(os.environ.get("MESHCORE_RESCAN_MINUTES", "10")),
-        "contacts_active_hours": int(os.environ.get("MESHCORE_CONTACTS_ACTIVE_HOURS", "24")),
-        "contacts_limit": int(os.environ.get("MESHCORE_CONTACTS_LIMIT", "20")),
+        "baudrate": _number("MESHCORE_BAUDRATE", 115200, 1),
+        "max_channel_scan": _number("MESHCORE_MAX_CHANNEL_SCAN", 0, 0),  # 0 = all slots
+        "rescan_minutes": _number("MESHCORE_RESCAN_MINUTES", 10, 1),
+        "contacts_active_hours": _number("MESHCORE_CONTACTS_ACTIVE_HOURS", 24, 1),
+        "contacts_limit": _number("MESHCORE_CONTACTS_LIMIT", 20, 1),
         "exclude_channels": {
             c.strip().lstrip("#").lower()
             for c in os.environ.get("MESHCORE_EXCLUDE_CHANNELS", "").split(",") if c.strip()
         },
-        "history_days": int(os.environ.get("MESHCORE_HISTORY_DAYS", "").strip() or 90),
+        "history_days": _number("MESHCORE_HISTORY_DAYS", 90, 0),
         "history_dms": os.environ.get("MESHCORE_HISTORY_DMS", "1").strip().lower() not in ("0", "no", "false", "off"),
         "history_file": os.path.expanduser(os.environ.get("MESHCORE_HISTORY_FILE", "").strip()) or default_path(),
-        "status_interval_sec": int(os.environ.get("MESHCORE_STATUS_INTERVAL_SEC", "120")),
+        "status_interval_sec": _number("MESHCORE_STATUS_INTERVAL_SEC", 120, 1),
         # Extra names/nicknames that count as "you" in channel messages, on
         # top of the device's own name (always checked automatically).
         # Comma-separated, e.g. if people call you something other than
@@ -79,10 +80,10 @@ def load_config():
         # explicitly set.
         "region": {
             "name": os.environ.get("MESHCORE_REGION_NAME") or None,
-            "freq": _parse_float_env("MESHCORE_REGION_FREQ"),
-            "bw": _parse_float_env("MESHCORE_REGION_BW"),
-            "sf": _parse_int_env("MESHCORE_REGION_SF"),
-            "cr": _parse_int_env("MESHCORE_REGION_CR"),
+            "freq": _number("MESHCORE_REGION_FREQ", None, kind=float),
+            "bw": _number("MESHCORE_REGION_BW", None, kind=float),
+            "sf": _number("MESHCORE_REGION_SF", None),
+            "cr": _number("MESHCORE_REGION_CR", None),
         },
         # Optional flood scope applied once at startup (device-wide
         # "default flood scope", same concept as the MeshCore app's
