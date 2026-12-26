@@ -44,7 +44,7 @@ Not included: a location/map view — not very useful in a terminal, so it was l
 **Quick start on Ubuntu/Debian (current releases):**
 
 ```bash
-git clone <this-repo-url> meshchat
+git clone https://github.com/oxinon/meshcore-terminal-chat.git meshchat
 cd meshchat
 ./install.sh
 ```
@@ -60,7 +60,7 @@ It's safe to re-run any time; every step is idempotent.
 **Manual install** (or on other distros):
 
 ```bash
-git clone <this-repo-url> meshchat
+git clone https://github.com/oxinon/meshcore-terminal-chat.git meshchat
 cd meshchat
 python3 -m venv venv
 source venv/bin/activate
@@ -220,4 +220,4 @@ Tests run against a simulated node, no hardware needed:
 
 ## License
 
-MIT (or your license of choice — adjust before publishing).
+[MIT](LICENSE)
