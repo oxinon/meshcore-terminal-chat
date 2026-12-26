@@ -1,0 +1,362 @@
+"""Tests against a simulated node on localhost - no hardware needed.
+
+    .venv/bin/python -m unittest discover -s tests -v
+"""
+import asyncio
+import logging
+import os
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import config  # noqa: E402
+import engine  # noqa: E402
+import history  # noqa: E402
+import logic  # noqa: E402
+import textutil  # noqa: E402
+
+
+class FakeNode:
+    """Speaks just enough of the companion protocol; serves one client at a
+    time and drops the old one for a new one, like the firmware does."""
+
+    def __init__(self):
+        self.connections = 0
+        self.mute = set()          # command codes that get no answer
+        self.sent = []
+        self.version = 14          # protocol version, 14 = firmware 1.18
+        self.channels = {0: b"Public", 30: b"far"}
+        self.contacts = []         # (name, type, last_advert)
+        self.queue = [b"\x08" + bytes([0, 2, 0]) + bytes(4) + b"Alice: m%d" % i for i in range(3)]
+        self.writer = None
+        self.loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        async def serve():
+            self.server = await asyncio.start_server(self.client, "127.0.0.1", 0)
+            self.port = self.server.sockets[0].getsockname()[1]
+            ready.set()
+
+        def run():
+            self.loop.create_task(serve())
+            self.loop.run_forever()
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        ready.wait(5)
+
+    @staticmethod
+    def pubkey(i):
+        return bytes([0xA0 + i]) * 32
+
+    def answer(self, d):
+        c = d[0]
+        if c == 1:
+            return [bytes([5, 1, 20, 22]) + bytes(32) + bytes(12) + (869618).to_bytes(4, "little")
+                    + (62500).to_bytes(4, "little") + bytes([7, 5]) + b"Test"]
+        if c == 22:
+            return [bytes([13, self.version, 175, 40]) + bytes(4) + b"03-Dec-2026\0" + b"Fake".ljust(40, b"\0")
+                    + b"v1.19.0".ljust(20, b"\0") + bytes(2)]
+        if c == 66:
+            if self.version < 14:
+                return [bytes([1, 1])]
+            command = d[1:].decode()
+            self.sent.append(command)
+            if command == "reboot":
+                return []
+            reply = {"get wifi.status": "> connected", "get wifi.ssid": "> Heim", "get wifi.ip": "> 10.0.0.9",
+                     "ver": "v1.19.0"}.get(command, "OK" if command.startswith("set ") else "Unknown command")
+            return [bytes([29]) + reply.encode()]
+        if c == 20:
+            return [bytes([12]) + (3982).to_bytes(2, "little")]
+        if c == 31:
+            if d[1] >= 40:
+                return [bytes([1, 2])]
+            name = self.channels.get(d[1], b"")
+            return [bytes([18, d[1]]) + name.ljust(32, b"\0") + bytes(16)]
+        if c == 32:
+            self.channels[d[1]] = d[2:34].rstrip(b"\0")
+            return [bytes([0])]
+        if c == 4:
+            frames = [bytes([3]) + self.pubkey(i) + bytes([kind, 0, 255]) + bytes(64)
+                      + name.encode().ljust(32, b"\0") + int(seen).to_bytes(4, "little") + bytes(12)
+                      for i, (name, kind, seen) in enumerate(self.contacts)]
+            return [bytes([2]) + len(frames).to_bytes(4, "little")] + frames + [bytes([4]) + bytes(4)]
+        if c == 2:
+            self.sent.append((d[7:13], d[13:]))
+            ack = bytes([0x82]) + b"ACK!" + bytes(4)      # takes a moment over the air
+            self.loop.call_later(0.2, lambda: self.writer.write(b">" + len(ack).to_bytes(2, "little") + ack))
+            return [bytes([6, 1]) + b"ACK!" + (500).to_bytes(4, "little")]
+        if c == 10:
+            return [self.queue.pop(0) if self.queue else bytes([10])]
+        if c == 3:
+            self.sent.append(d[7:])
+            return [bytes([0])]
+        return [bytes([1, 1])]
+
+    async def client(self, reader, writer):
+        self.connections += 1
+        if self.writer:
+            self.writer.close()
+        self.writer = writer
+        try:
+            while True:
+                head = await reader.readexactly(3)
+                data = await reader.readexactly(int.from_bytes(head[1:], "little"))
+                if data[0] in self.mute or "all" in self.mute:
+                    continue
+                for frame in self.answer(data):
+                    writer.write(b">" + len(frame).to_bytes(2, "little") + frame)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+
+    def kick(self):
+        self.loop.call_soon_threadsafe(self.writer.close)
+
+    def close(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(2)
+
+
+def wait_until(check, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class EngineTest(unittest.TestCase):
+    def setUp(self):
+        for key in [k for k in os.environ if k.startswith("MESHCORE_")]:
+            del os.environ[key]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.db = os.path.join(folder.name, "sub", "history.db")
+        os.environ["MESHCORE_HISTORY_FILE"] = self.db
+        self.node = FakeNode()
+        self.addCleanup(self.node.close)
+        self.addCleanup(setattr, engine, "HEARTBEAT_SEC", engine.HEARTBEAT_SEC)
+        self.addCleanup(setattr, engine, "HEARTBEAT_TIMEOUT", engine.HEARTBEAT_TIMEOUT)
+
+    def engine(self, port=None, host="127.0.0.1"):
+        os.environ.update(MESHCORE_TCP_HOST=host, MESHCORE_TCP_PORT=str(port or self.node.port))
+        e = engine.MeshEngine(config.load_config())
+        e.start()
+        self.addCleanup(e.stop)
+        return e
+
+    def connected(self, e, timeout=12):
+        self.assertTrue(wait_until(lambda: e.node_connected, timeout), e.status_text)
+
+    def test_start_buffered_messages_and_all_slots(self):
+        e = self.engine()
+        self.connected(e)
+        self.assertEqual(e.channels, {0: "Public", 30: "far"})
+        self.assertTrue(wait_until(lambda: len(e.messages[0]) == 3, 2), e.messages)
+        e.submit(e.action_send_channel(0, "hallo")).result(5)
+        self.assertEqual(self.node.sent[-1], b"hallo")
+
+    def test_detects_silent_node_and_recovers(self):
+        engine.HEARTBEAT_SEC, engine.HEARTBEAT_TIMEOUT = 0.5, 0.5
+        e = self.engine()
+        self.connected(e)
+        self.node.mute.add("all")
+        self.assertTrue(wait_until(lambda: not e.node_connected, 6))
+        e.submit(e.action_send_channel(0, "weg")).result(5)
+        self.assertIn("NOT sent", e.messages[0][-1]["text"])
+        self.node.mute.clear()
+        self.connected(e, 15)
+
+    def test_stops_fighting_with_other_client(self):
+        e = self.engine()
+        for _ in range(3):
+            self.connected(e)
+            self.node.kick()
+            self.assertTrue(wait_until(lambda: not e.node_connected, 3))
+        self.assertTrue(wait_until(lambda: "another network" in e.status_text, 2), e.status_text)
+        count = self.node.connections
+        time.sleep(4)
+        self.assertEqual(self.node.connections, count)
+        e.submit(e.action_rescan())          # 'r' = retry now
+        self.connected(e)
+
+    def test_channel_timeout_keeps_known_channels(self):
+        e = self.engine()
+        self.connected(e)
+        self.node.mute.add(31)
+        e.submit(e.action_rescan()).result(20)
+        self.assertFalse(e.last_result["ok"])
+        self.assertEqual(e.channels, {0: "Public", 30: "far"})
+
+    def test_clean_stop_in_every_state(self):
+        errors = []
+        handler = logging.Handler()
+        handler.emit = lambda rec: errors.append(rec.getMessage())
+        logging.getLogger("asyncio").addHandler(handler)
+        self.addCleanup(logging.getLogger("asyncio").removeHandler, handler)
+        muted = FakeNode()
+        muted.mute.add("all")
+        self.addCleanup(muted.close)
+        for port, delay in ((self.node.port, 0.01), (self.node.port, 1.5), (muted.port, 0.5), (1, 0.5)):
+            e = self.engine(port)
+            time.sleep(delay)
+            begin = time.monotonic()
+            e.stop()
+            self.assertFalse(e._thread.is_alive())
+            self.assertLess(time.monotonic() - begin, 5)
+        import gc
+        gc.collect()
+        self.assertEqual(errors, [])
+
+
+    def test_device_info_and_cli(self):
+        e = self.engine()
+        self.connected(e)
+        self.assertEqual(e.device_info, {"firmware": "v1.19.0", "build": "03-Dec-2026", "model": "Fake",
+                                         "wifi_status": "connected", "wifi_ssid": "Heim", "wifi_ip": "10.0.0.9"})
+        for command in ("ver", "set wifi.pwd sehr geheim", "reboot", "help"):
+            e.submit(e.action_cli(command)).result(20)
+        self.assertEqual(list(e.cli_log)[:6], [
+            ("cmd", "ver"), ("reply", "v1.19.0"), ("cmd", "set wifi.pwd ****"), ("reply", "OK"),
+            ("cmd", "reboot"), ("reply", "sent")])
+        self.assertIn("set wifi.pwd sehr geheim", self.node.sent)
+        self.assertNotIn("help", self.node.sent)
+        e.stop()
+        with open(self.db, "rb") as f:
+            self.assertFalse(b"wifi" in f.read())
+
+    def test_old_firmware_without_cli(self):
+        self.node.version = 13
+        e = self.engine()
+        self.connected(e)
+        self.assertNotIn("wifi_status", e.device_info)
+        e.submit(e.action_cli("ver")).result(5)
+        self.assertEqual(e.cli_log[-1][0], "error")
+        self.assertIn("1.18", e.cli_log[-1][1])
+
+    def test_history_survives_restart(self):
+        self.node.contacts = [("Bob", 1, time.time())]
+        sent_at = int(time.time()) - 7200
+        self.node.queue = [b"\x08" + bytes([0, 2, 0]) + sent_at.to_bytes(4, "little") + b"Alice: hi Test",
+                           b"\x08" + bytes([0, 2, 0]) + (5).to_bytes(4, "little") + b"Eve: bad clock"]
+        e = self.engine()
+        self.connected(e)
+        self.assertTrue(wait_until(lambda: e.unread.get(0) == 2, 2))
+        self.assertEqual(e.messages[0][0]["ts"], sent_at)
+        self.assertAlmostEqual(e.messages[0][1]["ts"], time.time(), delta=5)
+        self.assertEqual((e.unread_mentions, e.mention_count), ({0}, 1))
+        e.submit(e.action_send_dm(e.contacts[0], "geheim")).result(5)
+        self.assertEqual(self.node.sent[-1], (self.node.pubkey(0)[:6], b"geheim"))
+        self.assertTrue(wait_until(lambda: "Delivered" in e.messages["DM"][-1]["text"], 3), e.messages["DM"])
+        e.stop()
+        self.assertEqual(stat.S_IMODE(os.stat(self.db).st_mode), 0o600)
+
+        e = self.engine()
+        self.assertEqual(e.messages["DM"][0]["text"], "(to Bob) geheim")   # available before connecting
+        self.connected(e)
+        self.assertEqual([m["text"] for m in e.messages[0]], ["Alice: hi Test", "Eve: bad clock"])
+        self.assertEqual((e.unread, e.unread_mentions, e.mention_count), ({0: 2}, {0}, 0))
+        e.mark_read(0)
+        e.stop()
+
+        e = self.engine()
+        self.connected(e)
+        self.assertEqual(e.unread, {})
+        self.assertTrue(e.submit(e.action_delete_channel(0)).result(5)[0])
+        e.stop()
+        with open(self.db, "rb") as f:
+            data = f.read()
+        self.assertFalse(b"bad clock" in data, "deleted messages are still in the file")
+        self.assertIn(b"geheim", data)
+
+    def test_history_without_dms_and_off(self):
+        self.node.contacts = [("Bob", 1, time.time())]
+        os.environ["MESHCORE_HISTORY_DMS"] = "0"
+        e = self.engine()
+        self.connected(e)
+        e.submit(e.action_send_dm(e.contacts[0], "geheim")).result(5)
+        e.submit(e.action_send_channel(0, "offen")).result(5)
+        e.stop()
+        with open(self.db, "rb") as f:
+            data = f.read()
+        self.assertNotIn(b"geheim", data)
+        self.assertIn(b"offen", data)
+        os.remove(self.db)
+        os.environ["MESHCORE_HISTORY_DAYS"] = "0"
+        self.connected(self.engine())
+        self.assertFalse(os.path.exists(self.db))
+
+    def test_broken_history_does_not_stop_the_chat(self):
+        os.makedirs(os.path.dirname(self.db))
+        with open(self.db, "w") as f:
+            f.write("this is not a database" * 100)
+        e = self.engine()
+        self.connected(e)
+        self.assertIn("history is off", e.messages["DM"][0]["text"])
+        self.assertTrue(wait_until(lambda: len(e.messages[0]) == 3, 2))
+
+
+class HelperTest(unittest.TestCase):
+    def test_history_prune_and_slot_reuse(self):
+        with tempfile.TemporaryDirectory() as folder:
+            h = history.History(os.path.join(folder, "h.db"), 90)
+            msg = {"ts": 1.0, "kind": "in", "sender": None, "text": "x", "meta": {}}
+            h.add("a", msg, True)
+            h.add("b", msg, False)
+            h._db.execute("UPDATE messages SET saved_at = ? WHERE chat = 'a'", (time.time() - 91 * 86400,))
+            h.prune()
+            self.assertEqual((h.load("a", 9)[0], h.load("b", 9)), ([], ([msg], 0, False)))
+            h.close()
+        self.assertNotEqual(history.channel_id("a", "00"), history.channel_id("a", "01"))
+
+    def test_edit_line(self):
+        import curses
+        self.assertEqual(textutil.edit_line("hllo", 1, "a"), ("hallo", 2))
+        self.assertEqual(textutil.edit_line("hallo", 2, "\x7f"), ("hllo", 1))
+        self.assertEqual(textutil.edit_line("hallo", 0, "\x7f"), ("hallo", 0))
+        self.assertEqual(textutil.edit_line("hallo", 0, curses.KEY_DC), ("allo", 0))
+        self.assertEqual(textutil.edit_line("a👍🏽", 3, curses.KEY_LEFT)[0], "a👍🏽")
+        self.assertEqual(textutil.edit_line("ein zwei", 8, "\x17"), ("ein ", 4))
+        self.assertIsNone(textutil.edit_line("x", 0, curses.KEY_RESIZE))
+        self.assertEqual(textutil.visible_input("0123456789", 10, 5), ("6789", 4))
+        self.assertEqual(textutil.visible_input("0123456789", 0, 5), ("01234", 0))
+
+    def test_cli_warning(self):
+        for command in ("reboot", " PowerOff ", "shutdown", "set  wifi.enabled 0", "set radio 1,2,3,4", "set freq 868"):
+            self.assertTrue(logic.cli_warning(command), command)
+        for command in ("ver", "get wifi.pwd", "set name reboot", "set radio.rxgain on"):
+            self.assertIsNone(logic.cli_warning(command), command)
+
+    def test_dm_candidates(self):
+        def c(name, kind, seen):
+            return {"adv_name": name, "type": kind, "last_advert": seen, "public_key": name}
+        contacts = [c("Anna", 1, 5), c("Hanna", 1, 9), c("Relay", 2, 10), c("Bob", 1, 1)]
+        names = lambda q, dms=(): [x["adv_name"] for x in logic.dm_candidates(contacts, dms, q)]
+        self.assertEqual(names(""), ["Hanna", "Anna", "Bob"])
+        self.assertEqual(names("an"), ["Anna", "Hanna"])
+        self.assertEqual(names("", [{"meta": {"peer": "Bob"}}]), ["Bob", "Hanna", "Anna"])
+
+    def test_route_label(self):
+        self.assertEqual([logic.route_label(h) for h in (-1, 255, None, 0, 2)],
+                         ["route unknown"] * 3 + ["direct", "2 hop(s)"])
+
+    def test_text_limit_counts_sender_name_in_bytes(self):
+        self.assertEqual(logic.max_text_bytes("channel", "Jö"), 160 - 5)
+        self.assertEqual(logic.max_text_bytes("dm_text", "Jö"), 160)
+
+    def test_contacts_filter(self):
+        cfg = {"contacts_active_hours": 1, "contacts_limit": 2}
+        contacts = [{"last_advert": t} for t in (1000, 9000, 9500, 9900)]
+        view = logic.contacts_for_view(contacts, cfg, False, now=10000)
+        self.assertEqual([c["last_advert"] for c in view], [9900, 9500])
+        self.assertEqual(len(logic.contacts_for_view(contacts, cfg, True, now=10000)), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

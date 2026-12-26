@@ -1,0 +1,702 @@
+"""The curses interface: draws snapshots of the engine, sends it actions."""
+import curses
+import time
+
+from config import connection_label
+from logic import (
+    DM_KEY,
+    cli_masked,
+    cli_warning,
+    contacts_for_view,
+    dm_candidates,
+    max_text_bytes,
+    route_label,
+)
+from textutil import (
+    channel_display_name,
+    display_width,
+    edit_line,
+    fit_to_width,
+    human_ago,
+    pad_to_width,
+    truncate_to_width,
+    visible_input,
+    wrap_by_width,
+)
+
+
+def safe_addstr(stdscr, y, x, text, attr=0):
+    """addstr that swallows curses.error (e.g. writing past the edge of a
+    too-small terminal) so one problematic line doesn't abort every
+    subsequent line in the same block - unlike wrapping several addstr
+    calls in a single try/except, where the first failure skips the rest."""
+    try:
+        stdscr.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+
+
+# Hotkey hints per view, kept as one logical string and wrapped to fit the
+# terminal width at render time (see run_tui) instead of being silently
+# cut off when the window is narrow.
+HINTS = {
+    "chat": ("↑/↓ channel | PgUp/PgDn history | Enter/i compose | m DM | N new channel "
+             "| P public channel | T trace | K show key | D delete channel | c contacts | g status "
+             "| : command line | q quit"),
+    "contacts": "↑/↓ select | Enter write DM | D delete | a active/all | r refresh | c/Esc back | q quit",
+    "settings": ("n Name | t TX power | a Advert | A Flood advert | s Flood scope "
+                 "| r Reboot | : command line | g/Esc back | q quit"),
+}
+
+
+def draw_box(stdscr, y, x, h, w, title=None, border_pair=3):
+    """Draws an htop-style box with a title on the top edge."""
+    try:
+        stdscr.addstr(y, x, "┌" + "─" * (w - 2) + "┐", curses.color_pair(border_pair))
+        for i in range(1, h - 1):
+            stdscr.addstr(y + i, x, "│", curses.color_pair(border_pair))
+            stdscr.addstr(y + i, x + w - 1, "│", curses.color_pair(border_pair))
+        stdscr.addstr(y + h - 1, x, "└" + "─" * (w - 2) + "┘", curses.color_pair(border_pair))
+        if title:
+            label = f" {title} "
+            stdscr.addstr(y, x + 2, label, curses.color_pair(border_pair) | curses.A_BOLD)
+    except curses.error:
+        pass
+
+
+def format_message_line(m, key):
+    ts_str = time.strftime("%H:%M", time.localtime(m["ts"]))
+    kind = m["kind"]
+    meta = m.get("meta") or {}
+    is_mention = kind == "in" and bool(meta.get("mention"))
+    if kind == "out":
+        head = f"{ts_str} » {m.get('sender') or 'Me'}: "
+    elif kind == "sys":
+        head = f"{ts_str} ℹ "
+    else:
+        icon = "🔔" if is_mention else ("🔒" if key == DM_KEY else "📡")
+        sender = m.get("sender")
+        head = f"{ts_str} {icon} " + (f"{sender}: " if sender else "")
+
+    sig = ""
+    have_snr = meta.get("snr") is not None
+    have_rssi = meta.get("rssi") is not None
+    have_hops = meta.get("path_len") is not None
+    if have_snr or have_rssi or have_hops:
+        parts = []
+        if have_snr:
+            parts.append(f"SNR{meta['snr']}")
+        if have_rssi:
+            parts.append(f"RSSI{meta['rssi']}")
+        if have_hops:
+            hops = meta["path_len"]
+            parts.append("direct" if hops in (-1, 255) else f"{hops}h")
+        sig = "  📶" + "/".join(parts)
+
+    return head + m["text"] + sig, ("mention" if is_mention else kind)
+
+
+def wrap_messages(messages, key, width):
+    lines = []
+    width = max(10, width)
+    last_day = time.strftime("%Y-%m-%d")   # no separator if everything is from today
+    for m in messages:
+        day = time.strftime("%Y-%m-%d", time.localtime(m["ts"]))
+        if day != last_day:
+            lines.append((f"── {day} ──", "date"))
+            last_day = day
+        text, kind = format_message_line(m, key)
+        wrapped = wrap_by_width(text, width) or [text]
+        for line in wrapped:
+            lines.append((line, kind))
+    return lines
+
+
+def kind_pair(kind):
+    return {"out": 5, "sys": 6, "in": 8, "mention": 9, "date": 3}.get(kind, 8)
+
+
+def run_tui(stdscr, engine):
+    curses.curs_set(0)
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(50)   # otherwise Esc reacts a full second late
+    stdscr.nodelay(False)
+    stdscr.timeout(300)
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_GREEN)   # header
+    curses.init_pair(2, curses.COLOR_GREEN, -1)                   # connected / ok
+    curses.init_pair(3, curses.COLOR_CYAN, -1)                    # box border
+    curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_CYAN)    # selected row
+    curses.init_pair(5, curses.COLOR_GREEN, -1)                   # own messages
+    curses.init_pair(6, curses.COLOR_YELLOW, -1)                  # system/warning
+    curses.init_pair(7, curses.COLOR_RED, -1)                     # error / disconnected
+    curses.init_pair(8, curses.COLOR_WHITE, -1)                   # normal text
+    curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # @mention highlight
+
+    selected_idx = 0
+    scroll_offset = 0
+    channels_scroll = 0
+    contacts_scroll = 0
+    contacts_selected = 0
+    contacts_show_all = False
+    view = "chat"          # chat | contacts | settings | cli (always in insert mode)
+    mode = "normal"        # normal | insert
+    insert_target = None   # ("channel", key) | ("dm_target",) | ("dm_text", contact) | ("settings_name",) | ("settings_txpower",)
+    input_buffer = ""
+    input_pos = None       # cursor in input_buffer, None = at the end
+    cli_recall = 0         # how many commands back with the Up key, 0 = new one
+    cli_scroll = 0
+    picker_selected = 0    # selected row in the DM recipient list
+    status_msg = "Ready."
+    last_result_seen_ts = 0.0
+    mentions_beeped = 0    # engine.mention_count we've already alerted for
+
+    while True:
+        snap = engine.snapshot()
+        combined_keys = list(snap["channel_order"]) + [DM_KEY]
+        selected_idx = max(0, min(selected_idx, len(combined_keys) - 1))
+        current_key = combined_keys[selected_idx]
+
+        lr = snap.get("last_result")
+        if lr and lr["ts"] > last_result_seen_ts:
+            last_result_seen_ts = lr["ts"]
+            status_msg = ("✓ " if lr["ok"] else "✗ ") + lr["msg"]
+
+        # The channel currently being viewed counts as read immediately.
+        if view == "chat" and snap["unread"].pop(current_key, 0):
+            engine.mark_read(current_key)
+            snap["unread_mentions"].discard(current_key)
+        unread_mention_keys = snap["unread_mentions"]
+        if snap["mention_count"] > mentions_beeped:
+            mentions_beeped = snap["mention_count"]
+            try:
+                curses.beep()
+            except curses.error:
+                pass
+
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        box_w = max(w - 3, 20)
+
+        # ── Header ──
+        conn_txt = "CONNECTED" if snap["node_connected"] else "DISCONNECTED"
+        dev_name = (snap["device_status"] or {}).get("name") or "MeshCore"
+        header_left = f" MESHCHAT · {dev_name}"
+        if snap["unread"]:
+            header_left += f"   {sum(snap['unread'].values())} new"
+        if unread_mention_keys:
+            header_left += f"   🔔×{len(unread_mention_keys)}"
+        header = pad_to_width(header_left, w - len(conn_txt) - 2) + conn_txt + " "
+        header_pair = 1 if snap["node_connected"] else 7
+        safe_addstr(stdscr, 0, 0, truncate_to_width(header, w), curses.color_pair(header_pair) | curses.A_BOLD)
+
+        # ── Info line ──
+        ds = snap["device_status"] or {}
+        bat = ds.get("battery") or {}
+        bat_txt = f"{bat['voltage']}V (~{bat['percent']}%)" if bat.get("voltage") is not None else "?"
+        tx_txt = f"{ds.get('tx_power', '?')}/{ds.get('max_tx_power', '?')}dBm"
+        info_line = (f" {snap['status_text']}   🔋 {bat_txt}   TX {tx_txt}   "
+                      f"Contacts: {ds.get('contacts_count', '?')}")
+        safe_addstr(stdscr, 1, 0, truncate_to_width(info_line, w), curses.color_pair(8) | curses.A_DIM)
+
+        # ── Footer height: computed up front so the content area above
+        # shrinks instead of the hint line getting cut off when the
+        # terminal is narrow/short. Normal mode wraps the hint hotkeys
+        # across as many lines as needed; insert mode is always 2 lines
+        # (input prompt + short "Enter/Esc" line). ──
+        if mode == "insert":
+            hint_lines = ["Enter to send   Esc to cancel"]
+            footer_body = 2  # prompt line + the line above
+        else:
+            hint_lines = wrap_by_width(HINTS.get(view, ""), max(10, w - 4)) or [""]
+            footer_body = 1 + len(hint_lines)  # status line + hint line(s)
+        footer_total = min(footer_body + 1, h - 3)   # +1 spacer row above the screen edge
+        footer_total = max(footer_total, 2)
+        footer_y = h - footer_total
+
+        content_top = 2
+        content_bottom = max(content_top + 4, footer_y - 1)   # 1-row gap above the footer
+        content_h = max(4, content_bottom - content_top)
+
+        # ── Main area depending on view ──
+        if view == "chat":
+            # Channel list height: as tall as it needs to be up to the
+            # available space, but always leave the chat pane below at
+            # least min_chat_h rows - and scroll (like the contacts view)
+            # instead of just cutting channels off the bottom.
+            min_chat_h = 6
+            max_channels_h = max(3, content_h - min_chat_h)
+            channels_h = max(3, min(len(combined_keys) + 2, max_channels_h))
+            visible_channels = channels_h - 2
+
+            if selected_idx < channels_scroll:
+                channels_scroll = selected_idx
+            elif selected_idx >= channels_scroll + visible_channels:
+                channels_scroll = selected_idx - visible_channels + 1
+            channels_scroll = max(0, min(channels_scroll, max(0, len(combined_keys) - visible_channels)))
+
+            channels_title = "Channels"
+            if len(combined_keys) > visible_channels:
+                channels_title = f"Channels {channels_scroll + 1}-{min(channels_scroll + visible_channels, len(combined_keys))}/{len(combined_keys)}"
+            draw_box(stdscr, content_top, 1, channels_h, box_w, title=channels_title)
+            for i, key in enumerate(combined_keys[channels_scroll:channels_scroll + visible_channels]):
+                idx = channels_scroll + i
+                row = content_top + 1 + i
+                name = "🔒 DMs" if key == DM_KEY else channel_display_name(snap['channels'].get(key, str(key)))
+                if key in unread_mention_keys:
+                    name = "🔔 " + name
+                unread = snap["unread"].get(key, 0)
+                if unread:
+                    count = f" ({unread})"
+                    name = truncate_to_width(name, 23 - len(count)) + count
+                msgs = snap["messages"].get(key, [])
+                preview = ""
+                if msgs:
+                    preview = msgs[-1]["text"].replace("\n", " ")[:40]
+                line = f" {pad_to_width(name, 24)}{preview}"
+                line = fit_to_width(line, box_w - 2)
+                try:
+                    if idx == selected_idx:
+                        pair = curses.color_pair(4) | curses.A_BOLD
+                    elif key in unread_mention_keys:
+                        pair = curses.color_pair(9) | curses.A_BOLD
+                    elif unread:
+                        pair = curses.color_pair(2) | curses.A_BOLD
+                    else:
+                        pair = curses.color_pair(8)
+                    stdscr.addstr(row, 2, line, pair)
+                except curses.error:
+                    pass
+
+            chat_top = content_top + channels_h + 1
+            chat_h = max(4, content_bottom - chat_top)
+            title = "DMs" if current_key == DM_KEY else channel_display_name(snap['channels'].get(current_key, str(current_key)))
+            draw_box(stdscr, chat_top, 1, chat_h, box_w, title=f"Chat: {title}")
+
+            lines = wrap_messages(snap["messages"].get(current_key, []), current_key, box_w - 4)
+            visible = chat_h - 2
+            total = len(lines)
+            scroll_offset = max(0, min(scroll_offset, max(0, total - visible)))
+            start = max(0, total - visible - scroll_offset)
+            end = start + visible
+            for i, (line, kind) in enumerate(lines[start:end]):
+                try:
+                    attr = curses.color_pair(kind_pair(kind)) | (curses.A_BOLD if kind == "mention" else 0)
+                    stdscr.addstr(chat_top + 1 + i, 3, line[:box_w - 4], attr)
+                except curses.error:
+                    pass
+
+        elif view == "contacts":
+            now_ts = time.time()
+            contacts = contacts_for_view(snap["contacts"], engine.cfg, contacts_show_all, now_ts)
+            scope_txt = "all" if contacts_show_all else f"active in the last {engine.cfg['contacts_active_hours']} h"
+            draw_box(stdscr, content_top, 1, content_h, box_w,
+                     title=f"Mesh Contacts - {scope_txt}: {len(contacts)} of {len(snap['contacts'])}")
+            contacts_selected = max(0, min(contacts_selected, max(0, len(contacts) - 1)))
+            visible = content_h - 2
+            if contacts_selected < contacts_scroll:
+                contacts_scroll = contacts_selected
+            elif contacts_selected >= contacts_scroll + visible:
+                contacts_scroll = contacts_selected - visible + 1
+
+            if not contacts:
+                try:
+                    stdscr.addstr(content_top + 2, 3, "No contacts to show (a = active/all).", curses.color_pair(8))
+                except curses.error:
+                    pass
+            for i, c in enumerate(contacts[contacts_scroll:contacts_scroll + visible]):
+                idx = contacts_scroll + i
+                row = content_top + 1 + i
+                name = c.get("adv_name") or "?"
+                ago = human_ago(now_ts - (c.get("last_advert") or now_ts))
+                hops = c.get("out_path_len")
+                hop_txt = route_label(hops)
+                line = f" {pad_to_width(name, 20)} last seen {ago:<10} {hop_txt}"
+                line = fit_to_width(line, box_w - 2)
+                try:
+                    pair = curses.color_pair(4) | curses.A_BOLD if idx == contacts_selected else curses.color_pair(8)
+                    stdscr.addstr(row, 2, line, pair)
+                except curses.error:
+                    pass
+
+        elif view == "settings":
+            draw_box(stdscr, content_top, 1, content_h, box_w, title="Device Status & Settings")
+            radio = ds.get("radio") or {}
+            region_cfg = engine.cfg.get("region") or {}
+            region_label = region_cfg.get("name") or (
+                "configured" if region_cfg.get("freq") is not None else "not set (.env)"
+            )
+            scope_name = snap.get("flood_scope_name")
+            scope_label = scope_name if scope_name else "not set (classic/unscoped flood)"
+            info = snap["device_info"]
+            firmware = " ".join(x for x in (info.get("firmware"), f"({info['build']})" if info.get("build") else "",
+                                            info.get("model")) if x) or "?"
+            rows = [
+                (f"Name        : {ds.get('name', '?')}", 8),
+                (f"Firmware    : {firmware}", 8),
+                (f"Connection  : {connection_label(engine.cfg)} - {snap['status_text']}",
+                 2 if snap["node_connected"] else 7),
+            ]
+            if info.get("wifi_status"):
+                wifi = info["wifi_status"]
+                if wifi == "connected":
+                    wifi += f" to {info.get('wifi_ssid', '?')}, IP {info.get('wifi_ip', '?')}"
+                rows.append((f"WiFi        : {wifi}", 8))
+            rows += [
+                (f"Battery     : {bat_txt}", 8),
+                (f"Radio       : {radio.get('freq', '?')}MHz  BW {radio.get('bw', '?')}kHz  "
+                 f"SF {radio.get('sf', '?')}  CR {radio.get('cr', '?')}", 8),
+                (f"TX power    : {tx_txt}", 8),
+                (f"Contacts    : {ds.get('contacts_count', '?')}", 8),
+                (f"Region (.env): {region_label}", 8),
+                (f"Flood scope : {scope_label}", 8),
+                ("", 8),
+                ("[n] Name  [t] TX power  [a] Advert  [A] Flood advert  [s] Flood scope  [r] Reboot  "
+                 "[:] Command line", 3),
+            ]
+            if lr:
+                rows += [("", 8), (("✓ " if lr["ok"] else "✗ ") + lr["msg"], 2 if lr["ok"] else 7)]
+            for i, (text, pair) in enumerate(rows[:content_h - 2]):
+                safe_addstr(stdscr, content_top + 1 + i, 3, truncate_to_width(text, box_w - 6),
+                            curses.color_pair(pair))
+
+        elif view == "cli":
+            draw_box(stdscr, content_top, 1, content_h, box_w, title="Command line of the node")
+            lines = []
+            for kind, text in snap["cli_log"]:
+                pair = {"cmd": 2, "error": 7}.get(kind, 8)
+                prefix = "» " if kind == "cmd" else "  "
+                while True:   # plain cut instead of word wrap, keeps columns aligned
+                    part = truncate_to_width(text, box_w - 6)
+                    lines.append((prefix + part, pair))
+                    text = text[len(part):]
+                    if not text or not part:
+                        break
+            if not lines:
+                lines = [("  Enter a command, \"help\" shows the most useful ones.", 3)]
+            visible = content_h - 2
+            cli_scroll = max(0, min(cli_scroll, len(lines) - visible))
+            start = max(0, len(lines) - visible - cli_scroll)
+            for i, (text, pair) in enumerate(lines[start:start + visible]):
+                safe_addstr(stdscr, content_top + 1 + i, 2, text, curses.color_pair(pair))
+
+        # ── DM recipient list on top of the current view ──
+        candidates = []
+        if mode == "insert" and insert_target[0] == "dm_target":
+            candidates = dm_candidates(snap["contacts"], snap["messages"].get(DM_KEY, []), input_buffer)
+            picker_selected = max(0, min(picker_selected, len(candidates) - 1))
+            rows = content_h - 2
+            first = max(0, picker_selected - rows + 1)
+            for i in range(content_h):
+                safe_addstr(stdscr, content_top + i, 1, " " * box_w)
+            draw_box(stdscr, content_top, 1, content_h, box_w, title=f"Direct message to ({len(candidates)})")
+            if not candidates:
+                safe_addstr(stdscr, content_top + 1, 3, "No matching contact.", curses.color_pair(6))
+            for i, c in enumerate(candidates[first:first + rows]):
+                ago = human_ago(time.time() - (c.get("last_advert") or time.time()))
+                line = fit_to_width(f" {pad_to_width(c.get('adv_name') or '?', 32)} last seen {ago:<8} "
+                                    f"{(c.get('public_key') or '')[:8]}", box_w - 2)
+                chosen = first + i == picker_selected
+                safe_addstr(stdscr, content_top + 1 + i, 2, line,
+                            curses.color_pair(4) | curses.A_BOLD if chosen else curses.color_pair(8))
+
+        # ── Footer: input line + (possibly multi-line) hint ──
+        cursor = None
+        if mode == "insert":
+            free_slots_txt = ""
+            if insert_target and insert_target[0] in ("new_channel_slot", "new_public_channel_slot"):
+                occupied = set(snap["channels"].keys())
+                max_scan = engine.channel_slots
+                free_slots = [i for i in range(max_scan) if i not in occupied]
+                if free_slots:
+                    shown = ", ".join(str(i) for i in free_slots[:10])
+                    more = "…" if len(free_slots) > 10 else ""
+                    free_slots_txt = f"free: {shown}{more}"
+                else:
+                    free_slots_txt = "none free - raise MESHCORE_MAX_CHANNEL_SCAN or delete a channel"
+            prompts = {
+                "dm_target": "To (type to search): ",
+                "dm_text": f"Message to {insert_target[1].get('adv_name') or '?'}: "
+                           if insert_target[0] == "dm_text" else "",
+                "cli": "» ",
+                "cli_confirm": "Really run this command? [y/N] ",
+                "settings_name": "New device name: ",
+                "settings_txpower": f"New TX power (0-{ds.get('max_tx_power', '?')}): ",
+                "settings_scope": "Flood scope (region name, e.g. hansemesh; empty = classic/unscoped flood): ",
+                "new_channel_name": "Name for new channel: ",
+                "new_public_channel_name": ("Name for the public channel ('Public' = the one canonical "
+                                             "global channel; any other name = a new public topic channel "
+                                             "of its own, like #test): "),
+                "new_channel_secret": (
+                    f"Key for \u201e{insert_target[1] if insert_target and len(insert_target) > 1 else '?'}\u201c "
+                    "(32 hex characters, empty = automatic): "
+                ),
+                "new_channel_slot": f"Slot ({free_slots_txt}; empty = auto-pick): ",
+                "new_public_channel_slot": f"Slot ({free_slots_txt}; empty = auto-pick): ",
+            }
+            if insert_target and insert_target[0] == "channel":
+                prompt = "Message: "
+            else:
+                prompt = prompts.get(insert_target[0] if insert_target else "", "> ")
+            hint, hint_pair = hint_lines[0], 3
+            if insert_target[0] == "cli":
+                hint = "Enter run   ↑/↓ earlier commands   PgUp/PgDn scroll   Esc back"
+            elif insert_target[0] == "cli_confirm":
+                hint, hint_pair = f"{cli_masked(insert_target[1])}: {cli_warning(insert_target[1])}", 7
+            if insert_target and insert_target[0] in ("channel", "dm_text"):
+                limit = max_text_bytes(insert_target[0], ds.get("name"))
+                used = len(input_buffer.strip().encode("utf-8"))
+                hint = f"{used}/{limit} bytes   {hint}"
+                if used > limit:
+                    hint, hint_pair = f"{used}/{limit} bytes - too long, please shorten   Esc to cancel", 7
+            if insert_target[0] == "dm_target":
+                hint = "↑/↓ choose   Enter select   Esc cancel"
+            prompt = truncate_to_width(prompt, max(10, w - 24))
+            pos = len(input_buffer) if input_pos is None else min(input_pos, len(input_buffer))
+            shown, column = visible_input(input_buffer, pos, max(5, w - 4 - display_width(prompt)))
+            safe_addstr(stdscr, footer_y, 2, prompt + shown, curses.color_pair(2) | curses.A_BOLD)
+            cursor = (footer_y, min(w - 1, 2 + display_width(prompt) + column))
+            safe_addstr(stdscr, footer_y + 1, 2, hint[:w - 4], curses.color_pair(hint_pair))
+        else:
+            safe_addstr(stdscr, footer_y, 2, status_msg[:w - 4], curses.color_pair(8) | curses.A_DIM)
+            for i, line in enumerate(hint_lines):
+                row = footer_y + 1 + i
+                if row >= h - 1:   # never write the very last row (spacer, avoids curses edge errors)
+                    break
+                safe_addstr(stdscr, row, 2, line[:w - 4], curses.color_pair(3))
+
+        try:
+            curses.curs_set(1 if cursor else 0)
+            if cursor:
+                stdscr.move(*cursor)
+        except curses.error:
+            pass
+        stdscr.refresh()
+
+        try:
+            key = stdscr.get_wch()
+        except curses.error:
+            key = -1
+        except KeyboardInterrupt:
+            break
+
+        is_int = isinstance(key, int)
+
+        # ── Insert mode: typing text ──
+        if mode == "insert":
+            if (is_int and key in (10, 13, curses.KEY_ENTER)) or key in ("\n", "\r"):
+                text = input_buffer.strip()
+                target = insert_target
+                if (target[0] in ("channel", "dm_text", "cli")
+                        and len(text.encode("utf-8")) > max_text_bytes(target[0], ds.get("name"))):
+                    continue   # keep the text, the footer says why
+                input_pos = None
+                if target[0] in ("cli", "cli_confirm"):
+                    if target[0] == "cli_confirm":
+                        insert_target = ("cli",)
+                        if text.lower() == "y":
+                            engine.submit(engine.action_cli(target[1]))
+                    elif text and cli_warning(text):
+                        insert_target = ("cli_confirm", text)
+                    elif text:
+                        engine.submit(engine.action_cli(text))
+                    input_buffer = ""
+                    cli_recall = cli_scroll = 0
+                    continue
+                if target[0] == "dm_target":
+                    if candidates:
+                        insert_target = ("dm_text", candidates[picker_selected])
+                        input_buffer = ""
+                        selected_idx = combined_keys.index(DM_KEY)
+                    continue
+                if target[0] == "new_channel_name" and text:
+                    insert_target = ("new_channel_secret", text)
+                    input_buffer = ""
+                    continue
+                if target[0] == "new_channel_secret":
+                    # Empty is valid -> key auto-derived from the channel
+                    # name (the node's default behavior). Either way, on to
+                    # the slot step next.
+                    insert_target = ("new_channel_slot", target[1], text or None)
+                    input_buffer = ""
+                    continue
+                if target[0] == "new_public_channel_name":
+                    # Empty falls back to "Public" inside the action itself.
+                    insert_target = ("new_public_channel_slot", text or "Public")
+                    input_buffer = ""
+                    continue
+
+                if target[0] == "new_channel_slot":
+                    # Empty slot is valid -> auto-pick the first free one.
+                    engine.submit(engine.action_create_channel(target[1], target[2], text or None))
+                elif target[0] == "new_public_channel_slot":
+                    engine.submit(engine.action_add_public_channel(target[1], text or None))
+                elif target[0] == "settings_scope":
+                    # An empty field is valid here too -> clears the scope
+                    # (classic unscoped flood).
+                    engine.submit(engine.action_set_flood_scope(text))
+                elif text:
+                    if target[0] == "channel":
+                        engine.submit(engine.action_send_channel(target[1], text))
+                    elif target[0] == "dm_text":
+                        engine.submit(engine.action_send_dm(target[1], text))
+                    elif target[0] == "settings_name":
+                        engine.submit(engine.action_set_name(text))
+                    elif target[0] == "settings_txpower":
+                        engine.submit(engine.action_set_tx_power(text))
+                mode = "normal"
+                insert_target = None
+                input_buffer = ""
+                scroll_offset = 0
+            elif insert_target[0] == "cli_confirm" and key in (27, "\x1b"):
+                insert_target, input_buffer, input_pos = ("cli",), "", None
+            elif (is_int and key == 27) or key == "\x1b":
+                if view == "cli":
+                    view = "chat"
+                mode = "normal"
+                insert_target = None
+                input_buffer = ""
+                input_pos = None
+            elif insert_target[0] == "cli" and is_int and key in (curses.KEY_UP, curses.KEY_DOWN):
+                earlier = [t for kind, t in snap["cli_log"] if kind == "cmd" and "****" not in t]
+                cli_recall += 1 if key == curses.KEY_UP else -1
+                cli_recall = max(0, min(cli_recall, len(earlier)))
+                input_buffer, input_pos = (earlier[-cli_recall] if cli_recall else ""), None
+            elif insert_target[0] == "cli" and is_int and key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
+                cli_scroll = max(0, cli_scroll + (5 if key == curses.KEY_PPAGE else -5))
+            elif candidates and is_int and key in (curses.KEY_UP, curses.KEY_DOWN):
+                picker_selected += 1 if key == curses.KEY_DOWN else -1
+            elif not (is_int and key == -1):
+                pos = len(input_buffer) if input_pos is None else min(input_pos, len(input_buffer))
+                edited = edit_line(input_buffer, pos, key)
+                if edited:
+                    if edited[0] != input_buffer:
+                        picker_selected = 0
+                    input_buffer, input_pos = edited
+            continue
+
+        # ── Normal mode: hotkeys ──
+        input_pos = None
+        picker_selected = 0
+        if is_int and key in (curses.KEY_UP,) and view == "chat":
+            selected_idx = (selected_idx - 1) % len(combined_keys)
+            scroll_offset = 0
+        elif is_int and key in (curses.KEY_DOWN,) and view == "chat":
+            selected_idx = (selected_idx + 1) % len(combined_keys)
+            scroll_offset = 0
+        elif is_int and key in (curses.KEY_UP,) and view == "contacts":
+            contacts_selected = max(0, contacts_selected - 1)
+        elif is_int and key in (curses.KEY_DOWN,) and view == "contacts":
+            contacts_selected += 1
+        elif is_int and key == curses.KEY_PPAGE and view == "chat":
+            scroll_offset += 5
+        elif is_int and key == curses.KEY_NPAGE and view == "chat":
+            scroll_offset = max(0, scroll_offset - 5)
+        elif (not is_int and key in ("\n", "\r", "i")) or (is_int and key in (10, 13, curses.KEY_ENTER)):
+            if view == "chat":
+                if current_key == DM_KEY:
+                    mode, insert_target, input_buffer = "insert", ("dm_target",), ""
+                else:
+                    mode, insert_target, input_buffer = "insert", ("channel", current_key), ""
+            elif view == "contacts" and snap["contacts"]:
+                contacts_sorted = contacts_for_view(snap["contacts"], engine.cfg, contacts_show_all)
+                if 0 <= contacts_selected < len(contacts_sorted):
+                    contact = contacts_sorted[contacts_selected]
+                    view = "chat"
+                    selected_idx = combined_keys.index(DM_KEY)
+                    mode, insert_target, input_buffer = "insert", ("dm_text", contact), ""
+        elif not is_int and key == "m":
+            mode, insert_target, input_buffer = "insert", ("dm_target",), ""
+        elif not is_int and key == "N" and view == "chat":
+            mode, insert_target, input_buffer = "insert", ("new_channel_name",), ""
+        elif not is_int and key == "P" and view == "chat":
+            mode, insert_target, input_buffer = "insert", ("new_public_channel_name",), "Public"
+        elif not is_int and key == "T" and view == "chat":
+            status_msg = "Sending trace …"
+            engine.submit(engine.action_send_trace())
+        elif not is_int and key == "K" and view == "chat":
+            if current_key == DM_KEY:
+                status_msg = "DMs have no channel key."
+            else:
+                secret = snap["channel_secrets"].get(current_key)
+                cname = channel_display_name(snap["channels"].get(current_key, str(current_key)))
+                status_msg = f"Key for {cname}: {secret}" if secret else "Key not available."
+        elif not is_int and key == "D" and view == "chat":
+            if current_key == DM_KEY or not combined_keys:
+                status_msg = "DMs cannot be deleted."
+            else:
+                name = snap["channels"].get(current_key, str(current_key))
+                status_msg = confirm_and_run(
+                    engine, f"Channel \u201e{name}\u201c (slot {current_key}) will be deleted from the node, "
+                            "together with its saved history.",
+                    "Really delete?", lambda: engine.action_delete_channel(current_key), "Deletion cancelled.")
+        elif not is_int and key == "D" and view == "contacts":
+            contacts_sorted = contacts_for_view(snap["contacts"], engine.cfg, contacts_show_all)
+            if 0 <= contacts_selected < len(contacts_sorted):
+                contact = contacts_sorted[contacts_selected]
+                name = contact.get("adv_name") or "?"
+                status_msg = confirm_and_run(
+                    engine, f"Contact \u201e{name}\u201c will be removed from the contact list.",
+                    "Really delete?", lambda: engine.action_delete_contact(contact), "Deletion cancelled.")
+            else:
+                status_msg = "No contact selected."
+        elif not is_int and key == "a" and view == "contacts":
+            contacts_show_all = not contacts_show_all
+            contacts_selected = 0
+        elif not is_int and key == "c":
+            view = "chat" if view == "contacts" else "contacts"
+        elif not is_int and key == ":":
+            view, mode, insert_target, input_buffer = "cli", "insert", ("cli",), ""
+            cli_recall = cli_scroll = 0
+        elif not is_int and key == "g":
+            view = "chat" if view == "settings" else "settings"
+        elif not is_int and key == "n" and view == "settings":
+            mode, insert_target, input_buffer = "insert", ("settings_name",), ""
+        elif not is_int and key == "t" and view == "settings":
+            mode, insert_target, input_buffer = "insert", ("settings_txpower",), ""
+        elif not is_int and key == "s" and view == "settings":
+            mode, insert_target, input_buffer = "insert", ("settings_scope",), ""
+        elif not is_int and key == "a" and view == "settings":
+            status_msg = "Sending advert …"
+            engine.submit(engine.action_send_advert(False))
+        elif not is_int and key == "A" and view == "settings":
+            status_msg = "Sending flood advert …"
+            engine.submit(engine.action_send_advert(True))
+        elif not is_int and key == "r":
+            if view == "chat":
+                status_msg = "Scanning channels …"
+                engine.submit(engine.action_rescan())
+            elif view == "contacts":
+                status_msg = "Refreshing contacts …"
+                engine.submit(engine.action_refresh_contacts())
+            elif view == "settings":
+                status_msg = confirm_and_run(
+                    engine, "The device will now reboot. The connection will be rebuilt automatically afterward.",
+                    "Really reboot?", engine.action_reboot, "Reboot cancelled.")
+        elif (is_int and key == 27) or key == "\x1b":
+            if view != "chat":
+                view = "chat"
+        elif not is_int and key == "q":
+            break
+
+
+def confirm_and_run(engine, warning, question, action, cancelled):
+    """Leaves curses briefly, asks for confirmation and waits for the
+    result - for things that cannot simply be undone. `action` is only
+    called (and thereby started) after a "y"."""
+    curses.endwin()
+    print(f"\n⚠ {warning}")
+    msg = cancelled
+    if input(f"{question} [y/N] ").strip().lower() == "y":
+        msg = "Command sent."
+        fut = engine.submit(action())
+        if fut:
+            try:
+                _, msg = fut.result(timeout=15)
+            except Exception as e:
+                msg = f"Error: {e or 'no answer in time'}"
+    print(msg)
+    input("\n[Enter] back to dashboard ...")
+    curses.curs_set(0)
+    return msg

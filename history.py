@@ -1,0 +1,109 @@
+"""Local message history for meshchat (SQLite, unencrypted).
+
+The file is only readable by the current user. Problems with it must never
+stop the chat itself: on the first error the history switches itself off,
+and `error` says why.
+"""
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+
+
+def default_path():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(base, "meshchat", "history.db")
+
+
+def channel_id(name, secret_hex):
+    """Identifies a channel independently of its slot, which may be reused
+    for another channel later. Hashed so that the key is not stored."""
+    return "ch:" + hashlib.sha256(f"{name}\0{secret_hex or ''}".encode("utf-8")).hexdigest()[:32]
+
+
+class History:
+    def __init__(self, path, days):
+        self.days = days
+        self.error = None
+        self._db = None
+        self._lock = threading.Lock()
+        if days > 0:
+            self._run(lambda: self._open(path))
+
+    @property
+    def enabled(self):
+        return self._db is not None
+
+    def _open(self, path):
+        folder = os.path.dirname(os.path.abspath(path))
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        # Create the file ourselves so it is never readable by others.
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+        os.chmod(path, 0o600)
+        db = sqlite3.connect(path, timeout=2, check_same_thread=False)
+        db.execute("PRAGMA secure_delete = ON")   # overwrite deleted messages
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY, chat TEXT NOT NULL, saved_at REAL NOT NULL,
+                ts REAL NOT NULL, kind TEXT NOT NULL, sender TEXT, text TEXT NOT NULL,
+                meta TEXT NOT NULL, unread INTEGER NOT NULL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, id)")
+        self._db = db
+
+    def _run(self, action, default=None):
+        with self._lock:
+            try:
+                return action()
+            except (OSError, sqlite3.Error, ValueError) as e:
+                logging.error("Message history switched off: %s", e)
+                self.error = str(e)
+                if self._db is not None:
+                    self._db.close()
+                    self._db = None
+                return default
+
+    def _write(self, sql, args):
+        def action():
+            if self._db is not None:
+                with self._db:
+                    self._db.execute(sql, args)
+        self._run(action)
+
+    def prune(self):
+        self._write("DELETE FROM messages WHERE saved_at < ?", (time.time() - self.days * 86400,))
+
+    def add(self, chat, msg, unread):
+        self._write(
+            "INSERT INTO messages (chat, saved_at, ts, kind, sender, text, meta, unread) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (chat, time.time(), msg["ts"], msg["kind"], msg["sender"], msg["text"],
+             json.dumps(msg["meta"]), int(unread)))
+
+    def mark_read(self, chat):
+        self._write("UPDATE messages SET unread = 0 WHERE chat = ? AND unread = 1", (chat,))
+
+    def delete_chat(self, chat):
+        self._write("DELETE FROM messages WHERE chat = ?", (chat,))
+
+    def load(self, chat, limit):
+        """Returns (messages oldest first, number of unread, any unread mention)."""
+        def action():
+            if self._db is None:
+                return [], 0, False
+            rows = self._db.execute(
+                "SELECT ts, kind, sender, text, meta, unread FROM messages "
+                "WHERE chat = ? ORDER BY id DESC LIMIT ?", (chat, limit)).fetchall()[::-1]
+            messages = [{"ts": r[0], "kind": r[1], "sender": r[2], "text": r[3],
+                         "meta": json.loads(r[4])} for r in rows]
+            mention = any(r[5] and m["meta"].get("mention") for r, m in zip(rows, messages))
+            return messages, sum(r[5] for r in rows), mention
+        return self._run(action, ([], 0, False))
+
+    def close(self):
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None

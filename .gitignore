@@ -1,0 +1,17 @@
+# Personal settings (IP address, names)
+.env
+
+# Runtime data
+*.log
+*.log.*
+*.db
+*.db-journal
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Editor
+.vscode/
