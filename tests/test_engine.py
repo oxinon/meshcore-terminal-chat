@@ -7,6 +7,7 @@ import contextlib
 import io
 import logging
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -95,7 +96,7 @@ class FakeNode:
                       + int(seen).to_bytes(4, "little")
                       for i, (name, kind, seen) in listed]
             return [bytes([2]) + len(frames).to_bytes(4, "little")] + frames + [bytes([4]) + newest.to_bytes(4, "little")]
-        if c == 15:
+        if c == 15:   # remove contact
             self.contacts[d[1] - 0xA0] = None
             return [bytes([0])]
         if c == 2:
@@ -125,6 +126,10 @@ class FakeNode:
                     writer.write(b">" + len(frame).to_bytes(2, "little") + frame)
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
+
+    def dm(self, i, text, sent=0):
+        """A direct message from contact i, as handed out by get_msg."""
+        return bytes([7]) + self.pubkey(i)[:6] + bytes([0, 0]) + sent.to_bytes(4, "little") + text.encode()
 
     def push(self, code, i):
         """Unasked notification about contact i, e.g. 0x80 = advert received."""
@@ -270,12 +275,14 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((e.unread_mentions, e.mention_count), ({0}, 1))
         e.submit(e.action_send_dm(e.contacts[0], "geheim")).result(5)
         self.assertEqual(self.node.sent[-1], (self.node.pubkey(0)[:6], b"geheim"))
-        self.assertTrue(wait_until(lambda: "Delivered" in e.messages["DM"][-1]["text"], 3), e.messages["DM"])
+        bob = logic.dm_key(self.node.pubkey(0).hex())
+        self.assertTrue(wait_until(lambda: "Delivered" in e.messages[bob][-1]["text"], 3), e.messages[bob])
         e.stop()
         self.assertEqual(stat.S_IMODE(os.stat(self.db).st_mode), 0o600)
 
         e = self.engine()
-        self.assertEqual(e.messages["DM"][0]["text"], "(to Bob) geheim")   # available before connecting
+        self.assertEqual(e.messages[bob][0]["text"], "geheim")   # available before connecting
+        self.assertEqual(e.snapshot()["dm_names"], {bob: "Bob"})
         self.connected(e)
         self.assertEqual([m["text"] for m in e.messages[0]], ["Alice: hi Test", "Eve: bad clock"])
         self.assertEqual((e.unread, e.unread_mentions, e.mention_count), ({0: 2}, {0}, 0))
@@ -323,6 +330,35 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(seen(), {"Eve": now})
         self.assertEqual(e.device_status["contacts_count"], 1)
 
+    def test_one_conversation_per_contact(self):
+        now = int(time.time())
+        self.node.contacts = [("Anna", 1, now), ("Bob", 1, now)]
+        self.node.queue = [self.node.dm(0, "from Anna"), self.node.dm(1, "from Bob"), self.node.dm(2, "from ?")]
+        anna, bob, carl = (logic.dm_key(self.node.pubkey(i).hex()) for i in range(3))
+        texts = lambda: {k: [m["text"] for m in v if m["kind"] != "sys"]
+                         for k, v in e.snapshot()["messages"].items() if logic.is_dm(k)}
+        e = self.engine()
+        self.connected(e)
+        self.assertTrue(wait_until(lambda: len(texts()) == 3, 2), texts())
+        unknown = carl[:3 + 12]
+        self.assertEqual(texts(), {anna: ["from Anna"], bob: ["from Bob"], unknown: ["from ?"]})
+        self.assertEqual(e.unread, {anna: 1, bob: 1, unknown: 1})
+        e.submit(e.action_send_dm(e.contacts[1], "to Bob")).result(5)
+        self.assertEqual(texts()[bob], ["from Bob", "to Bob"])
+
+        # The unknown sender becomes known, Bob gets renamed
+        self.node.contacts = [("Anna", 1, now), ("Bobby", 1, now + 1), ("Carl", 1, now + 1)]
+        self.node.push(0x80, 2)
+        self.assertTrue(wait_until(lambda: carl in texts(), 7), texts())
+        self.assertEqual((texts()[carl], unknown in texts(), e.unread[carl]), (["from ?"], False, 1))
+        self.assertEqual(e.snapshot()["dm_names"], {anna: "Anna", bob: "Bobby", carl: "Carl"})
+
+        self.assertTrue(e.submit(e.action_delete_conversation(anna)).result(5)[0])
+        e.stop()
+        e = self.engine(port=1)      # not connected: everything comes from the file
+        self.assertEqual(texts(), {bob: ["from Bob", "to Bob"], carl: ["from ?"]})
+        self.assertEqual(e.unread, {bob: 1, carl: 1})
+
     def test_mention_ignores_sender_name(self):
         os.environ["MESHCORE_MENTION_NAMES"] = "Joe"
         e = engine.MeshEngine(config.load_config())    # not started
@@ -342,7 +378,7 @@ class EngineTest(unittest.TestCase):
         old.add(history.channel_id("Pub\nlic", "00" * 16), {**raw, "sender": None}, True)
         old.close()
         e = self.engine()
-        self.assertEqual([(m["sender"], m["text"]) for m in e.messages["DM"]], [("E ve", "old one")])
+        self.assertEqual([(m["sender"], m["text"]) for m in e.messages["dm:unknown"]], [("E ve", "old one")])
         self.connected(e)
         self.assertTrue(wait_until(lambda: len(e.messages[0]) == 2, 2), e.messages)
         self.assertEqual([m["text"] for m in e.messages[0]], ["old one", "Alice: a b c"])
@@ -372,7 +408,7 @@ class EngineTest(unittest.TestCase):
             f.write("this is not a database" * 100)
         e = self.engine()
         self.connected(e)
-        self.assertIn("history is off", e.messages["DM"][0]["text"])
+        self.assertIn("history is off", e.messages["SYSTEM"][0]["text"])
         self.assertTrue(wait_until(lambda: len(e.messages[0]) == 3, 2))
 
 
@@ -413,6 +449,49 @@ class HelperTest(unittest.TestCase):
         for text in ("Grüße 👍🏽 ❤️", "👨\u200d👩\u200d👧", "日本語", "🏴\U000e0067\U000e0062\U000e007f"):
             self.assertEqual(textutil.clean_text(text), text)
 
+    def test_history_splits_old_common_dm_chat(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "h.db")
+            backup = path + ".before-dm-split"
+            bob, carl = "b0" * 32, "c0" * 6
+            def msg(kind, sender, text, **meta):
+                return {"ts": 1.0, "kind": kind, "sender": sender, "text": text, "meta": meta}
+            h = history.History(path, 90)
+            h.add("ch:1", msg("in", None, "channel"), False)
+            h.close()
+            self.assertFalse(os.path.exists(backup))     # nothing to convert, no copy
+            h = history.History(path, 90)
+            h.add("DM", msg("in", "Bob", "one", peer=bob), True)
+            h.add("DM", msg("out", "Me", "two", peer=bob), False)
+            h.add("DM", msg("in", carl, "three"), False)
+            h.close()
+            for _ in range(2):   # the second start must not change anything
+                h = history.History(path, 90)
+                h.prune()
+                self.assertEqual(sorted(h.dm_chats()), ["dm:" + bob, "dm:" + carl])
+                messages, unread, _ = h.load("dm:" + bob, 9)
+                self.assertEqual(([m["text"] for m in messages], unread), (["one", "two"], 1))
+                self.assertEqual(len(h.load("ch:1", 9)[0]), 1)
+                h.close()
+            self.assertEqual(stat.S_IMODE(os.stat(backup).st_mode), 0o600)
+            with contextlib.closing(sqlite3.connect(backup)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE chat = 'DM'").fetchone(), (3,))
+            os.utime(backup, (1, 1))
+            h = history.History(path, 90)
+            h.prune()
+            h.close()
+            self.assertFalse(os.path.exists(backup))
+
+    def test_chat_rows(self):
+        messages = {1: [{"ts": 9}], "dm:a": [{"ts": 1}], "dm:b": [{"ts": 2}], "dm:empty": []}
+        everything = [0, 1, "dm:b", "dm:a", "SYSTEM"]
+        self.assertEqual(logic.chat_rows([0, 1], messages, None, 0), (everything, 0))
+        self.assertEqual(logic.chat_rows([0, 1], messages, "dm:a", 0), (everything, 3))
+        self.assertEqual(logic.chat_rows([0, 1], messages, 7, 99), (everything, 4))          # channel is gone
+        self.assertEqual(logic.chat_rows([0], messages, "dm:new", 0)[0][1], "dm:new")        # nothing written yet
+        full = {"dm:abcdef": [{"ts": 1}]}
+        self.assertEqual(logic.chat_rows([0], full, "dm:abc", 0), ([0, "dm:abcdef", "SYSTEM"], 1))
+
     def test_edit_line(self):
         import curses
         self.assertEqual(textutil.edit_line("hllo", 1, "a"), ("hallo", 2))
@@ -435,10 +514,10 @@ class HelperTest(unittest.TestCase):
         def c(name, kind, seen):
             return {"adv_name": name, "type": kind, "last_advert": seen, "public_key": name}
         contacts = [c("Anna", 1, 5), c("Hanna", 1, 9), c("Relay", 2, 10), c("Bob", 1, 1)]
-        names = lambda q, dms=(): [x["adv_name"] for x in logic.dm_candidates(contacts, dms, q)]
+        names = lambda q, dms={}: [x["adv_name"] for x in logic.dm_candidates(contacts, dms, q)]
         self.assertEqual(names(""), ["Hanna", "Anna", "Bob"])
         self.assertEqual(names("an"), ["Anna", "Hanna"])
-        self.assertEqual(names("", [{"meta": {"peer": "Bob"}}]), ["Bob", "Hanna", "Anna"])
+        self.assertEqual(names("", {"dm:Bob": [{"ts": 1}]}), ["Bob", "Hanna", "Anna"])
 
     def test_follow_selection(self):
         a, b, c = ({"public_key": k} for k in "abc")

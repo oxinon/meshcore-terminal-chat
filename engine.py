@@ -17,7 +17,7 @@ except ImportError:
 
 from config import connection_label
 from history import History, channel_id
-from logic import CLI_HELP, CLI_MIN_FIRMWARE, DM_KEY, cli_masked
+from logic import CLI_HELP, CLI_MIN_FIRMWARE, SYSTEM_KEY, cli_masked, dm_key, is_dm
 from textutil import channel_display_name, clean_text
 
 CONNECT_TIMEOUT_TCP = 10     # seconds; an unreachable IP would otherwise block for minutes
@@ -83,12 +83,14 @@ class MeshEngine:
         self.mention_count = 0         # mentions received since start
         self.chat_ids = {}             # channel idx -> id in the history
         self._buffered_until = 0.0     # until then, incoming messages may be old ones
+        self.dm_names = {}             # conversation -> last known name
         self.history = History(cfg["history_file"], cfg["history_days"])
         self.history.prune()
         if cfg["history_dms"]:
-            self._load_history(DM_KEY, "DM")
+            for chat_id in self.history.dm_chats():
+                self._load_history(chat_id, chat_id)
         if self.history.error:
-            self._append_message(DM_KEY, "sys", None, f"⚠ Message history is off: {self.history.error}")
+            self._append_message(SYSTEM_KEY, "sys", None, f"⚠ Message history is off: {self.history.error}")
         self.flood_scope_name = None   # last known device-side default flood scope (None = unscoped)
 
     # ── Lifecycle ──────────────────────────────────────────────────
@@ -168,12 +170,13 @@ class MeshEngine:
                 "unread": dict(self.unread),
                 "unread_mentions": set(self.unread_mentions),
                 "mention_count": self.mention_count,
+                "dm_names": dict(self.dm_names),
             }
 
     def _chat_id(self, key):
         """Id of a chat in the history, None if it is not to be saved."""
-        if key == DM_KEY:
-            return "DM" if self.cfg["history_dms"] else None
+        if is_dm(key):
+            return key if self.cfg["history_dms"] else None
         return self.chat_ids.get(key)
 
     def _load_history(self, key, chat_id):
@@ -182,6 +185,10 @@ class MeshEngine:
         for m in messages:   # may have been saved by a version that did not clean them
             m["sender"], m["text"] = clean_text(m["sender"] or "") or None, clean_text(m["text"])
         self.messages[key] = deque(messages, maxlen=MESSAGES_PER_CHAT)
+        for m in messages:
+            name = m["sender"] if m["kind"] == "in" else m["meta"].get("to")
+            if is_dm(key) and name:
+                self.dm_names[key] = name
         self._forget_unread(key)
         if unread:
             self.unread[key] = unread
@@ -366,7 +373,7 @@ class MeshEngine:
             try:
                 await step()
             except Exception as e:
-                self._append_message(DM_KEY, "sys", None, f"⚠ {what} failed: {e}")
+                self._append_message(SYSTEM_KEY, "sys", None, f"⚠ {what} failed: {e}")
         self._startup_settings_applied = True
 
         # Only now fetch messages: the node hands each buffered message out
@@ -396,7 +403,7 @@ class MeshEngine:
                 try:
                     await self._setup_channels()
                 except Exception as e:
-                    self._append_message(DM_KEY, "sys", None, f"⚠ Channel scan failed: {e}")
+                    self._append_message(SYSTEM_KEY, "sys", None, f"⚠ Channel scan failed: {e}")
                 try:   # complete list, in case a change was missed
                     await self._refresh_contacts()
                 except Exception as e:
@@ -466,12 +473,18 @@ class MeshEngine:
         prefix = payload.get("pubkey_prefix") or ""
         mc = self.meshcore
         contact = mc.get_contact_by_key_prefix(prefix) if mc and prefix else None
-        name = contact.get("adv_name") if contact else (prefix[:12] or "unknown")
+        if contact:
+            key = dm_key(contact.get("public_key"))
+        else:   # possibly a removed contact we already have a conversation with
+            key = dm_key(prefix)
+            if prefix:
+                key = next((k for k in list(self.messages) if is_dm(k) and k.startswith(key)), key)
+        name = (contact or {}).get("adv_name") or self.dm_names.get(key) or prefix or "unknown"
         text = payload.get("text", "")
         meta = self._extract_signal(payload)
-        if contact:
-            meta["peer"] = contact.get("public_key")
-        self._append_message(DM_KEY, "in", name, text, meta, ts=self._message_time(payload))
+        with self.lock:
+            self.dm_names[key] = clean_text(name)
+        self._append_message(key, "in", name, text, meta, ts=self._message_time(payload))
 
     async def _on_contact_change(self, event):
         self._contacts_changed.set()
@@ -487,7 +500,7 @@ class MeshEngine:
         if freq is None and bw is None and sf is None and cr is None:
             return  # nothing configured - node's existing radio setting stays untouched
         if None in (freq, bw, sf, cr):
-            self._append_message(DM_KEY, "sys", None,
+            self._append_message(SYSTEM_KEY, "sys", None,
                                   "⚠ MESHCORE_REGION_* is only partially set - FREQ/BW/SF/CR must "
                                   "all four be specified. Skipped, radio setting unchanged.")
             return
@@ -495,7 +508,7 @@ class MeshEngine:
         if result.type == EventType.ERROR:
             raise RuntimeError(str(result.payload))
         label = f" ({r['name']})" if r.get("name") else ""
-        self._append_message(DM_KEY, "sys", None,
+        self._append_message(SYSTEM_KEY, "sys", None,
                               f"ℹ Region{label} applied: {freq}MHz / {bw}kHz / SF{sf} / CR{cr}")
         try:
             await self._commands.send_appstart()
@@ -545,7 +558,7 @@ class MeshEngine:
             return
         await self._set_default_flood_scope(scope)
         label = self.flood_scope_name or scope
-        self._append_message(DM_KEY, "sys", None, f"ℹ Flood scope set to \u201e{label}\u201c.")
+        self._append_message(SYSTEM_KEY, "sys", None, f"ℹ Flood scope set to \u201e{label}\u201c.")
 
     async def action_set_flood_scope(self, scope_str):
         scope = scope_str.strip() or None
@@ -611,7 +624,25 @@ class MeshEngine:
                 self.contacts = [{**c, "adv_name": clean_text(c.get("adv_name") or "")}
                                  for c in mc.contacts.values()]
                 self.device_status["contacts_count"] = len(self.contacts)
+                self._update_conversations()
             return True
+
+    def _update_conversations(self):
+        """Applies the contact list to the conversations: current names, and
+        unknown senders who have become known. Call with self.lock held."""
+        for c in self.contacts:
+            key = dm_key(c["public_key"])
+            short = dm_key(c["public_key"][:12])
+            if short in self.messages:
+                merged = sorted([*self.messages.pop(short), *self.messages[key]], key=lambda m: m["ts"])
+                self.messages[key] = deque(merged, maxlen=MESSAGES_PER_CHAT)
+                self.dm_names.pop(short, None)
+                unread = self.unread.pop(short, 0)
+                if unread:
+                    self.unread[key] = self.unread.get(key, 0) + unread
+                self.history.rename_chat(short, key)
+            if key in self.messages and c["adv_name"]:
+                self.dm_names[key] = c["adv_name"]
 
     async def _follow_contacts(self):
         """Keeps the contacts up to date while adverts come in."""
@@ -731,25 +762,27 @@ class MeshEngine:
 
     async def action_send_dm(self, recipient, text):
         target_name = recipient.get("adv_name") or "?"
+        key = dm_key(recipient.get("public_key"))
+        with self.lock:
+            self.dm_names[key] = target_name
         if not self.meshcore:
-            self._append_message(DM_KEY, "sys", None, f"⚠ Not connected - NOT sent to {target_name}: {text}")
+            self._append_message(key, "sys", None, f"⚠ Not connected - NOT sent: {text}")
             return
-        self._append_message(DM_KEY, "out", "Me", f"(to {target_name}) {text}",
-                             {"peer": recipient.get("public_key")})
+        self._append_message(key, "out", "Me", text, {"to": target_name})
         # Prefer the library's own entry, its route is kept up to date
         contact = self.meshcore.get_contact_by_key_prefix(recipient.get("public_key") or "") or recipient
         result = await self._commands.send_msg(contact, text)
         if result.type == EventType.ERROR:
-            self._append_message(DM_KEY, "sys", None, f"⚠ DM to {target_name} failed: {result.payload}", save=True)
+            self._append_message(key, "sys", None, f"⚠ Send failed: {result.payload}", save=True)
             return
         # Direct messages DO get an ACK from the recipient (unlike channel
         # messages) - wait for it in the background and report how it got
         # there, same idea as the double-checkmark + hop count the phone
         # app shows. Runs as its own task so the UI/engine keep working
         # while we wait (can take a few seconds, especially over flood).
-        asyncio.create_task(self._await_dm_ack(target_name, contact, result.payload or {}))
+        asyncio.create_task(self._await_dm_ack(key, contact, result.payload or {}))
 
-    async def _await_dm_ack(self, target_name, contact, sent_payload):
+    async def _await_dm_ack(self, key, contact, sent_payload):
         expected_ack = sent_payload.get("expected_ack")
         if not expected_ack or not hasattr(self.meshcore, "wait_for_event"):
             return
@@ -761,7 +794,7 @@ class MeshEngine:
         except Exception:
             ack_event = None
         if ack_event is None:
-            self._append_message(DM_KEY, "sys", None, f"⚠ No delivery confirmation from {target_name} (timeout).", save=True)
+            self._append_message(key, "sys", None, f"⚠ No delivery confirmation (timeout).", save=True)
             return
 
         ack_payload = ack_event.payload or {}
@@ -780,7 +813,7 @@ class MeshEngine:
         else:
             route_txt = f"via {hops} repeater(s)"
         trip_txt = f", {trip_ms}ms" if trip_ms is not None else ""
-        self._append_message(DM_KEY, "sys", None, f"✓ Delivered to {target_name} ({route_txt}{trip_txt}).", save=True)
+        self._append_message(key, "sys", None, f"✓ Delivered ({route_txt}{trip_txt}).", save=True)
 
     async def action_send_trace(self):
         """Sends a MeshCore trace packet and reports which/how many
@@ -798,23 +831,23 @@ class MeshEngine:
             payload = result.payload or {}
             suggested_timeout = payload.get("suggested_timeout")
             timeout = (suggested_timeout / 1000 * 1.5) if suggested_timeout else 12.0
-            self._append_message(DM_KEY, "sys", None, "ℹ Trace sent - waiting for repeaters to answer …")
+            self._append_message(SYSTEM_KEY, "sys", None, "ℹ Trace sent - waiting for repeaters to answer …")
             trace_event = await self.meshcore.wait_for_event(
                 EventType.TRACE_DATA, attribute_filters={"tag": tag}, timeout=timeout)
             if trace_event is None:
-                self._append_message(DM_KEY, "sys", None, "⚠ Trace: no repeater answered (timeout).")
+                self._append_message(SYSTEM_KEY, "sys", None, "⚠ Trace: no repeater answered (timeout).")
                 return
             path = (trace_event.payload or {}).get("path") or []
             repeaters = [p for p in path if "hash" in p]
             if not repeaters:
-                self._append_message(DM_KEY, "sys", None,
+                self._append_message(SYSTEM_KEY, "sys", None,
                                       "ℹ Trace: 0 repeaters relayed it (none in range, or all direct).")
                 return
             detail = ", ".join(f"{p['hash']} (SNR {p['snr']})" for p in repeaters)
-            self._append_message(DM_KEY, "sys", None,
+            self._append_message(SYSTEM_KEY, "sys", None,
                                   f"✓ Trace: {len(repeaters)} repeater(s) relayed it - {detail}")
         except Exception as e:
-            self._append_message(DM_KEY, "sys", None, f"⚠ Trace failed: {e}")
+            self._append_message(SYSTEM_KEY, "sys", None, f"⚠ Trace failed: {e}")
 
     async def action_rescan(self):
         if not self.meshcore:
@@ -911,14 +944,14 @@ class MeshEngine:
 
             if secret is not None and name.startswith("#"):
                 self._append_message(
-                    DM_KEY, "sys", None,
+                    SYSTEM_KEY, "sys", None,
                     "ℹ Note: channel names starting with '#' always use the key "
                     "automatically derived from the name - the custom key you entered "
                     "is ignored by the node. To use a custom key, create the channel "
                     "without a leading '#'.")
             if name.lstrip("#").strip().lower() == "public":
                 self._append_message(
-                    DM_KEY, "sys", None,
+                    SYSTEM_KEY, "sys", None,
                     "ℹ Note: this creates a '#hashtag'-style channel keyed from the "
                     "name \u201ePublic\u201c, not MeshCore's actual shared Public channel - "
                     "it won't be able to talk to other people's real #Public. Use the "
@@ -1005,6 +1038,17 @@ class MeshEngine:
             msg = str(e)
             self._set_last_result(False, msg)
             return False, msg
+
+    async def action_delete_conversation(self, key):
+        """Deletes the messages on this computer, the contact stays."""
+        with self.lock:
+            self.messages.pop(key, None)
+            self.dm_names.pop(key, None)
+            self._forget_unread(key)
+        self.history.delete_chat(key)
+        msg = "Conversation deleted."
+        self._set_last_result(True, msg)
+        return True, msg
 
     async def action_refresh_contacts(self):
         try:

@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -29,6 +30,7 @@ class History:
         self.days = days
         self.error = None
         self._db = None
+        self._backup = path + ".before-dm-split"
         self._lock = threading.Lock()
         if days > 0:
             self._run(lambda: self._open(path))
@@ -52,6 +54,28 @@ class History:
                 meta TEXT NOT NULL, unread INTEGER NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, id)")
         self._db = db
+        self._split_dms()
+
+    def _split_dms(self):
+        """Earlier versions kept all direct messages in one chat "DM". Moves
+        them to one chat per contact, after making a copy of the file."""
+        rows = self._db.execute("SELECT id, sender, meta FROM messages "
+                                "WHERE chat = 'DM' AND kind IN ('in', 'out')").fetchall()
+        if not rows:
+            return
+        os.close(os.open(self._backup, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600))
+        copy = sqlite3.connect(self._backup)
+        try:
+            self._db.backup(copy)
+        finally:
+            copy.close()
+        with self._db:
+            for row_id, sender, meta in rows:
+                peer = json.loads(meta).get("peer")
+                if not peer and re.fullmatch("[0-9a-f]{12}", sender or ""):
+                    peer = sender   # unknown senders were shown by their key
+                self._db.execute("UPDATE messages SET chat = ? WHERE id = ?",
+                                 ("dm:" + (peer or "unknown"), row_id))
 
     def _run(self, action, default=None):
         with self._lock:
@@ -74,6 +98,11 @@ class History:
 
     def prune(self):
         self._write("DELETE FROM messages WHERE saved_at < ?", (time.time() - self.days * 86400,))
+        try:   # the copy must not outlive the messages in it
+            if self.enabled and os.path.getmtime(self._backup) < time.time() - self.days * 86400:
+                os.remove(self._backup)
+        except OSError:
+            pass   # usually: there is none
 
     def add(self, chat, msg, unread):
         self._write(
@@ -87,6 +116,16 @@ class History:
 
     def delete_chat(self, chat):
         self._write("DELETE FROM messages WHERE chat = ?", (chat,))
+
+    def rename_chat(self, old, new):
+        self._write("UPDATE messages SET chat = ? WHERE chat = ?", (new, old))
+
+    def dm_chats(self):
+        def action():
+            if self._db is None:
+                return []
+            return [r[0] for r in self._db.execute("SELECT DISTINCT chat FROM messages WHERE chat LIKE 'dm:%'")]
+        return self._run(action, [])
 
     def load(self, chat, limit):
         """Returns (messages oldest first, number of unread, any unread mention)."""

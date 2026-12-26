@@ -10,7 +10,7 @@ It talks to the node directly over the network (TCP) or USB-serial using the [`m
 
 - **Automatic channel discovery** — on start, meshchat asks the node for every configured mesh channel and adds it to the UI automatically. No manual mapping needed, and a periodic rescan picks up channels added later without a restart.
 - **Channel chat** — read and send messages on any discovered channel.
-- **Direct messages** — pick the recipient from a searchable list (recent conversations first).
+- **Direct messages** — every contact has a conversation of its own in the chat list, the latest first. Pick the recipient of a new one from a searchable list.
 - **Contact list** — see recently active contacts with last-seen time and hop count, updated automatically as adverts come in, jump straight into a DM with one keypress, or remove a contact you no longer need (with confirmation).
 - **Signal quality badges** — incoming messages show hop count (or "direct") whenever the firmware reports it, plus SNR/RSSI when available.
 - **Send an advert** — announce your node to the mesh on demand, either zero-hop (direct neighbors only) or flood (network-wide), right from the settings view.
@@ -140,15 +140,15 @@ The connection from `.env` can be overridden for a single run:
 
 | Key | Action |
 |---|---|
-| `↑` / `↓` | Select channel |
+| `↑` / `↓` | Select channel or conversation |
 | `PgUp` / `PgDn` | Scroll chat history |
-| `Enter` / `i` | Write a message (enters insert mode) |
+| `Enter` / `i` | Write a message to the selected channel or conversation (enters insert mode) |
 | `m` | Write a direct message to a contact |
 | `N` | Create a new channel — asks for a name, then optionally a 32-hex-character secret key (leave empty to auto-derive one from the name, "hashtag channel" style — see note below), then which channel **slot** to use (shows the currently free ones; leave empty to auto-pick the first free one) |
 | `P` | Add a public channel — asks for a name (prefilled `Public`, editable), then the slot. Typing `Public` gets you MeshCore's one canonical, world-shared Public channel (fixed well-known key); any other name creates a new, separate public **topic** channel instead (key auto-derived from that name, like `#test`) — see note below |
 | `T` | Send a trace packet and report which/how many repeaters answered (see delivery confirmation note below) |
 | `K` | Show the selected channel's secret key (e.g. to share it with someone) |
-| `D` | Delete the selected channel (with confirmation) |
+| `D` | Delete the selected channel, or the saved messages of the selected conversation (with confirmation) |
 | `c` | Toggle the contacts view |
 | `g` | Toggle the device status / settings view (firmware, WiFi, battery, radio) |
 | `:` | Open the command line of the node |
@@ -192,8 +192,9 @@ Typing is kept in a separate mode so single letters never collide with hotkeys:
 Channel and direct messages are stored in `~/.local/share/meshchat/history.db` and removed after 90 days (`MESHCORE_HISTORY_DAYS`).
 
 - The file is **not encrypted**. Only your user account can read it, but so can anyone with access to that account, the disk or a backup.
-- Deleting a channel (`D`) also deletes its saved history.
-- Turning the history off does not remove what is already stored. To erase everything, quit meshchat and delete the file.
+- Deleting a channel (`D`) also deletes its saved history. In a conversation, `D` deletes only the messages, the contact stays.
+- Earlier versions kept all direct messages in one common chat. They are moved to their conversations at the first start; the previous state is kept as `history.db.before-dm-split` and removed after `MESHCORE_HISTORY_DAYS`. Messages you delete in meshchat stay in that copy, so delete the file yourself if you do not want to keep it.
+- Turning the history off does not remove what is already stored. To erase everything, quit meshchat and delete the file, as well as `history.db.before-dm-split` if it exists.
 - Messages the node buffered while meshchat was closed show the time they were sent, as long as the sender's clock is plausible.
 
 ## How it works

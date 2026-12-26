@@ -4,12 +4,15 @@ import time
 
 from config import connection_label
 from logic import (
-    DM_KEY,
+    SYSTEM_KEY,
+    chat_rows,
     cli_masked,
     cli_warning,
     contacts_for_view,
     dm_candidates,
+    dm_key,
     follow_selection,
+    is_dm,
     max_text_bytes,
     route_label,
 )
@@ -42,7 +45,7 @@ def safe_addstr(stdscr, y, x, text, attr=0):
 # cut off when the window is narrow.
 HINTS = {
     "chat": ("↑/↓ channel | PgUp/PgDn history | Enter/i compose | m DM | N new channel "
-             "| P public channel | T trace | K show key | D delete channel | c contacts | g status "
+             "| P public channel | T trace | K show key | D delete | c contacts | g status "
              "| : command line | q quit"),
     "contacts": "↑/↓ select | Enter write DM | D delete | a active/all | r refresh | c/Esc back | q quit",
     "settings": ("n Name | t TX power | a Advert | A Flood advert | s Flood scope "
@@ -75,7 +78,7 @@ def format_message_line(m, key):
     elif kind == "sys":
         head = f"{ts_str} ℹ "
     else:
-        icon = "🔔" if is_mention else ("🔒" if key == DM_KEY else "📡")
+        icon = "🔔" if is_mention else ("🔒" if is_dm(key) else "📡")
         sender = m.get("sender")
         head = f"{ts_str} {icon} " + (f"{sender}: " if sender else "")
 
@@ -113,6 +116,20 @@ def wrap_messages(messages, key, width):
     return lines
 
 
+def contact_of(snap, key):
+    """The contact of a conversation, None if it is not in the contact list."""
+    return next((c for c in snap["contacts"] if dm_key(c.get("public_key")) == key), None)
+
+
+def chat_name(snap, key):
+    if key == SYSTEM_KEY:
+        return "ℹ System"
+    if is_dm(key):
+        name = (contact_of(snap, key) or {}).get("adv_name") or snap["dm_names"].get(key)
+        return "🔒 " + (name or key[3:15])
+    return channel_display_name(snap["channels"].get(key, str(key)))
+
+
 def kind_pair(kind):
     return {"out": 5, "sys": 6, "in": 8, "mention": 9, "date": 3}.get(kind, 8)
 
@@ -136,6 +153,7 @@ def run_tui(stdscr, engine):
     curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # @mention highlight
 
     selected_idx = 0
+    selected_key = None    # selected chat, None = nothing chosen yet, show the first row
     scroll_offset = 0
     channels_scroll = 0
     contacts_scroll = 0
@@ -157,9 +175,12 @@ def run_tui(stdscr, engine):
 
     while True:
         snap = engine.snapshot()
-        combined_keys = list(snap["channel_order"]) + [DM_KEY]
-        selected_idx = max(0, min(selected_idx, len(combined_keys) - 1))
+        combined_keys, selected_idx = chat_rows(snap["channel_order"], snap["messages"], selected_key, selected_idx)
         current_key = combined_keys[selected_idx]
+        # Until the channels are loaded the first row is just some conversation
+        # that nobody chose - do not settle on it or mark it as read.
+        if selected_key is not None or snap["node_connected"]:
+            selected_key = current_key
 
         lr = snap.get("last_result")
         if lr and lr["ts"] > last_result_seen_ts:
@@ -167,7 +188,7 @@ def run_tui(stdscr, engine):
             status_msg = ("✓ " if lr["ok"] else "✗ ") + lr["msg"]
 
         # The channel currently being viewed counts as read immediately.
-        if view == "chat" and snap["unread"].pop(current_key, 0):
+        if view == "chat" and selected_key is not None and snap["unread"].pop(current_key, 0):
             engine.mark_read(current_key)
             snap["unread_mentions"].discard(current_key)
         unread_mention_keys = snap["unread_mentions"]
@@ -246,7 +267,7 @@ def run_tui(stdscr, engine):
             for i, key in enumerate(combined_keys[channels_scroll:channels_scroll + visible_channels]):
                 idx = channels_scroll + i
                 row = content_top + 1 + i
-                name = "🔒 DMs" if key == DM_KEY else channel_display_name(snap['channels'].get(key, str(key)))
+                name = truncate_to_width(chat_name(snap, key), 23)
                 if key in unread_mention_keys:
                     name = "🔔 " + name
                 unread = snap["unread"].get(key, 0)
@@ -274,8 +295,8 @@ def run_tui(stdscr, engine):
 
             chat_top = content_top + channels_h + 1
             chat_h = max(4, content_bottom - chat_top)
-            title = "DMs" if current_key == DM_KEY else channel_display_name(snap['channels'].get(current_key, str(current_key)))
-            draw_box(stdscr, chat_top, 1, chat_h, box_w, title=f"Chat: {title}")
+            title = chat_name(snap, current_key)
+            draw_box(stdscr, chat_top, 1, chat_h, box_w, title=truncate_to_width(f"Chat: {title}", box_w - 6))
 
             lines = wrap_messages(snap["messages"].get(current_key, []), current_key, box_w - 4)
             visible = chat_h - 2
@@ -388,7 +409,7 @@ def run_tui(stdscr, engine):
         # ── DM recipient list on top of the current view ──
         candidates = []
         if mode == "insert" and insert_target[0] == "dm_target":
-            candidates = dm_candidates(snap["contacts"], snap["messages"].get(DM_KEY, []), input_buffer)
+            candidates = dm_candidates(snap["contacts"], snap["messages"], input_buffer)
             picker_selected = follow_selection(candidates, picker_key, picker_selected)
             picker_key = candidates[picker_selected].get("public_key") if candidates else None
             rows = content_h - 2
@@ -513,7 +534,8 @@ def run_tui(stdscr, engine):
                     if candidates:
                         insert_target = ("dm_text", candidates[picker_selected])
                         input_buffer = ""
-                        selected_idx = combined_keys.index(DM_KEY)
+                        view, scroll_offset = "chat", 0
+                        selected_key = dm_key(candidates[picker_selected].get("public_key"))
                     continue
                 if target[0] == "new_channel_name" and text:
                     insert_target = ("new_channel_secret", text)
@@ -586,10 +608,10 @@ def run_tui(stdscr, engine):
         input_pos = None
         picker_selected, picker_key = 0, None
         if is_int and key in (curses.KEY_UP,) and view == "chat":
-            selected_idx = (selected_idx - 1) % len(combined_keys)
+            selected_key = combined_keys[(selected_idx - 1) % len(combined_keys)]
             scroll_offset = 0
         elif is_int and key in (curses.KEY_DOWN,) and view == "chat":
-            selected_idx = (selected_idx + 1) % len(combined_keys)
+            selected_key = combined_keys[(selected_idx + 1) % len(combined_keys)]
             scroll_offset = 0
         elif is_int and key in (curses.KEY_UP,) and view == "contacts":
             contacts_selected, contacts_key = max(0, contacts_selected - 1), None
@@ -601,8 +623,14 @@ def run_tui(stdscr, engine):
             scroll_offset = max(0, scroll_offset - 5)
         elif (not is_int and key in ("\n", "\r", "i")) or (is_int and key in (10, 13, curses.KEY_ENTER)):
             if view == "chat":
-                if current_key == DM_KEY:
-                    mode, insert_target, input_buffer = "insert", ("dm_target",), ""
+                if current_key == SYSTEM_KEY:
+                    status_msg = "Nothing can be sent here. Press m to write a direct message."
+                elif is_dm(current_key):
+                    contact = contact_of(snap, current_key)
+                    if contact:
+                        mode, insert_target, input_buffer = "insert", ("dm_text", contact), ""
+                    else:
+                        status_msg = "Cannot reply: the sender is not in the contact list of the node."
                 else:
                     mode, insert_target, input_buffer = "insert", ("channel", current_key), ""
             elif view == "contacts" and snap["contacts"]:
@@ -610,7 +638,7 @@ def run_tui(stdscr, engine):
                 if 0 <= contacts_selected < len(contacts_sorted):
                     contact = contacts_sorted[contacts_selected]
                     view = "chat"
-                    selected_idx = combined_keys.index(DM_KEY)
+                    selected_key, scroll_offset = dm_key(contact.get("public_key")), 0
                     mode, insert_target, input_buffer = "insert", ("dm_text", contact), ""
         elif not is_int and key == "m":
             mode, insert_target, input_buffer = "insert", ("dm_target",), ""
@@ -622,15 +650,22 @@ def run_tui(stdscr, engine):
             status_msg = "Sending trace …"
             engine.submit(engine.action_send_trace())
         elif not is_int and key == "K" and view == "chat":
-            if current_key == DM_KEY:
-                status_msg = "DMs have no channel key."
+            if current_key not in snap["channels"]:
+                status_msg = "Only channels have a key."
             else:
                 secret = snap["channel_secrets"].get(current_key)
                 cname = channel_display_name(snap["channels"].get(current_key, str(current_key)))
                 status_msg = f"Key for {cname}: {secret}" if secret else "Key not available."
         elif not is_int and key == "D" and view == "chat":
-            if current_key == DM_KEY or not combined_keys:
-                status_msg = "DMs cannot be deleted."
+            if current_key == SYSTEM_KEY:
+                status_msg = "The system notes cannot be deleted, they are not saved anyway."
+            elif is_dm(current_key):
+                status_msg = confirm_and_run(
+                    engine, f"The conversation with „{chat_name(snap, current_key)[2:]}“ will be deleted on "
+                            "this computer. The contact stays.",
+                    "Really delete?", lambda: engine.action_delete_conversation(current_key), "Deletion cancelled.")
+                if current_key not in engine.messages:
+                    selected_key = combined_keys[selected_idx + 1]   # the system notes always follow
             else:
                 name = snap["channels"].get(current_key, str(current_key))
                 status_msg = confirm_and_run(

@@ -17,7 +17,34 @@ reboot, poweroff             ask for confirmation first
 All commands: https://docs.meshcore.io/companion_cli/"""
 
 CONTACT_TYPES_WITHOUT_DM = (2, 4)   # repeaters and sensors
-DM_KEY = "DM"   # pseudo-channel where all direct messages are collected
+SYSTEM_KEY = "SYSTEM"   # pseudo-chat for notes that belong to no conversation
+
+
+def dm_key(public_key):
+    """Key of the conversation with a contact. For unknown senders only the
+    first 12 characters of the public key are known."""
+    return "dm:" + (public_key or "unknown")
+
+
+def is_dm(key):
+    return isinstance(key, str) and key.startswith("dm:")
+
+
+def chat_rows(channel_order, messages, selected, row):
+    """The chat list and the selected row in it: channels, conversations
+    (latest first), system notes. The selection sticks to the chat; `row` is
+    used if it is gone. A selected conversation is listed even while empty."""
+    dms = sorted((k for k, v in messages.items() if is_dm(k) and v),
+                 key=lambda k: messages[k][-1]["ts"], reverse=True)
+    if is_dm(selected) and selected not in dms:
+        # The sender may have become known, which completes the key.
+        full = next((k for k in dms if k.startswith(selected)), None)
+        if full:
+            selected = full
+        else:
+            dms.insert(0, selected)
+    keys = list(channel_order) + dms + [SYSTEM_KEY]
+    return keys, keys.index(selected) if selected in keys else max(0, min(row, len(keys) - 1))
 
 
 def route_label(hops):
@@ -38,20 +65,16 @@ def contacts_for_view(contacts, cfg, show_all, now=None):
     return [c for c in result if (c.get("last_advert") or 0) >= oldest][:cfg["contacts_limit"]]
 
 
-def dm_candidates(contacts, dm_messages, query):
+def dm_candidates(contacts, messages, query):
     """Contacts for the recipient list: recent DM partners first, then by
     last advert. A search matches anywhere in the name, but names starting
     with it come first."""
-    recent = {}
-    for i, m in enumerate(dm_messages):
-        peer = (m.get("meta") or {}).get("peer")
-        if peer:
-            recent[peer] = i
+    recent = {k: v[-1]["ts"] for k, v in messages.items() if is_dm(k) and v}
     query = query.strip().lower()
     result = [c for c in contacts if c.get("type") not in CONTACT_TYPES_WITHOUT_DM
               and query in (c.get("adv_name") or "").lower()]
     result.sort(key=lambda c: (not (c.get("adv_name") or "").lower().startswith(query),
-                               -recent.get(c.get("public_key"), -1), -(c.get("last_advert") or 0)))
+                               -recent.get(dm_key(c.get("public_key")), 0), -(c.get("last_advert") or 0)))
     return result
 
 

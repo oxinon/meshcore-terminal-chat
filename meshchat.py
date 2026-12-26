@@ -27,7 +27,7 @@ Files: config.py (settings), engine.py (connection and actions), ui.py
 messages), textutil.py (text width and editing).
 
 Controls — normal mode (chat view):
-    Up / Down    Select channel
+    Up / Down    Select channel or conversation
     PgUp/PgDn    Scroll history
     Enter / i    Compose a message (insert mode)
     m            Write a direct message to a contact
@@ -35,7 +35,7 @@ Controls — normal mode (chat view):
     P            Add a public channel (name 'Public' = the canonical one, any other name = a new topic channel)
     T            Send a trace (see which/how many repeaters answer)
     K            Show the selected channel's key (to share it)
-    D            Delete the selected channel (with confirmation)
+    D            Delete the selected channel or conversation (with confirmation)
     c            Toggle contacts view
     g            Toggle device status/settings view
     :            Command line of the node (firmware 1.18+)
