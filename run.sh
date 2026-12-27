@@ -26,7 +26,7 @@ source "$VENV_DIR/bin/activate"
 # Only install when requirements.txt changed since the last successful
 # install: starts faster and works without internet access.
 STAMP="$VENV_DIR/.installed-requirements"
-if ! cmp -s requirements.txt "$STAMP"; then
+if [ ! -f "$STAMP" ] || [ "$(cat requirements.txt)" != "$(cat "$STAMP")" ]; then
     echo "[run.sh] Installing dependencies …"
     # The venv's own "python -m pip" (not a bare "pip"), so we never
     # accidentally fall back to the system pip.
