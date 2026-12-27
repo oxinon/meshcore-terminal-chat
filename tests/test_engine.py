@@ -48,9 +48,20 @@ class FakeNode:
             self.port = self.server.sockets[0].getsockname()[1]
             ready.set()
 
+        async def finish():
+            # Left pending, open connections would be reported as "Task was destroyed" whenever the garbage
+            # collector finds them, possibly in the middle of another test.
+            self.server.close()
+            tasks = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         def run():
             self.loop.create_task(serve())
             self.loop.run_forever()
+            self.loop.run_until_complete(finish())
+            self.loop.close()
 
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
