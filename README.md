@@ -37,11 +37,11 @@ Not included: a location/map view — not very useful in a terminal, so it was l
   ```bash
   sudo usermod -aG dialout $USER
   ```
-  (log out and back in for the group change to take effect)
+  (on Arch Linux the group is `uucp`; log out and back in for the change to take effect). `install.sh` does this for you.
 
 ## Installation
 
-**Quick start on Ubuntu/Debian (current releases):**
+**Quick start on Linux and macOS:**
 
 ```bash
 git clone https://github.com/oxinon/meshcore-terminal-chat.git meshchat
@@ -49,23 +49,33 @@ cd meshchat
 ./install.sh
 ```
 
-`install.sh` will:
-- install the system packages needed (`python3`, `python3-venv`, `python3-pip`, `python3-full`) via `apt`
-- add your user to the `dialout` group (serial port access — you'll need to log out/in or run `newgrp dialout` afterwards)
-- set up a local `.venv` and install `meshcore` + `python-dotenv` into it (delegates to `run.sh --setup-only`)
-- **ask** (interactively, off by default) whether to also install a system-wide `meshchat` launcher command under `/usr/local/bin`, so you can just type `meshchat` from anywhere instead of `cd`-ing into the project folder — the app itself always stays project-local either way, this only adds a small wrapper script
+Run it as your normal user, not with `sudo`. It asks for your password itself when it needs root rights. `install.sh` will:
 
-It's safe to re-run any time; every step is idempotent.
+1. install Python with `venv` and `pip` if it is missing, and a C compiler where there are no prebuilt Python packages (mainly 32-bit systems and Alpine)
+2. on Linux, add your user to the group for serial ports, `dialout` or `uucp` (log out and back in afterwards)
+3. set up a local `.venv` with `meshcore` and `python-dotenv`, and create `.env` from the example
+4. **ask** whether to also install a `meshchat` command in `/usr/local/bin`, so you can start it from any folder. The app itself stays in the project folder.
 
-**Manual install** (or on other distros):
+It is safe to run again at any time, for example after an update or to repair a broken `.venv`.
+
+| Option | Effect |
+|---|---|
+| `--launcher` / `--no-launcher` | Install the `meshchat` command, or don't, without asking |
+| `--no-system` | No system packages, no group change |
+| `--no-piwheels` | On 32-bit ARM, don't use prebuilt packages from [piwheels.org](https://www.piwheels.org/) |
+| `--help` | Show all options |
+
+**Supported systems:** everything with `apt`, `dnf`, `yum`, `pacman`, `zypper` or `apk`, and macOS with [Homebrew](https://brew.sh/). On other systems, install Python 3.10+ with `venv` and `pip` yourself first. The script needs `bash`; on Alpine, install it with `apk add bash`. If your distribution only has an older Python (e.g. RHEL 9 or openSUSE Leap 15), the script stops and says so; install a newer `python3` first.
+
+**Manual install:**
 
 ```bash
 git clone https://github.com/oxinon/meshcore-terminal-chat.git meshchat
 cd meshchat
-python3 -m venv venv
-source venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-sudo usermod -aG dialout $USER   # log out/in afterwards
+sudo usermod -aG dialout $USER   # Linux with USB only; on Arch the group is uucp. Log out/in afterwards
 ```
 
 `curses` ships with the Python standard library on Linux and macOS. On Windows you'll additionally need `pip install windows-curses`.
